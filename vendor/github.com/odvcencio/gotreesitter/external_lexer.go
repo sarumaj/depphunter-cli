@@ -1,6 +1,11 @@
 package gotreesitter
 
-import "unicode/utf8"
+import (
+	"unicode/utf8"
+
+	"github.com/odvcencio/gotreesitter/internal/scanmode"
+	"github.com/odvcencio/gotreesitter/internal/scannerspan"
+)
 
 // byteOrderMarkRune is the decoded rune value of a UTF-8 byte order mark
 // (the bytes 0xEF 0xBB 0xBF). C tree-sitter excludes it from the column
@@ -245,6 +250,45 @@ func (l *ExternalLexer) AdvanceUntilNewline(skip bool) int {
 	return n
 }
 
+// AdvanceLineContent consumes valid UTF-8 before CR, LF, NUL, an invalid
+// UTF-8 byte, or EOF. It returns consumed bytes, rune count, and the last rune.
+// Invalid bytes remain for the caller's existing scalar path.
+func (l *ExternalLexer) AdvanceLineContent(skip bool) (int, int, rune) {
+	if l == nil {
+		return 0, 0, 0
+	}
+	if l.pos >= len(l.source) {
+		l.recordReadFrontier()
+		return 0, 0, 0
+	}
+	start := l.pos
+	n, count, last := scannerspan.LineContent(l.source[start:])
+	if n == 0 {
+		l.recordReadFrontier()
+		return 0, 0, 0
+	}
+	l.pos += n
+	// All consumed rune starts are valid UTF-8, so each contributes only
+	// cursor+1. The final cursor dominates them and still records an invalid
+	// boundary's extra four bytes before the caller takes the scalar path.
+	l.recordReadFrontier()
+	l.point.Column += uint32(n)
+	if l.columnDataValid {
+		columns := count
+		if start == 0 && hasBOMPrefix(l.source[:n]) {
+			columns--
+		}
+		l.columnData += uint32(columns)
+	}
+	if skip {
+		l.startPos = l.pos
+		l.startPoint = l.point
+	} else {
+		l.advancedContent = true
+	}
+	return n, count, last
+}
+
 // MarkEnd marks the current scanner position as the token end.
 func (l *ExternalLexer) MarkEnd() {
 	l.endPos = l.pos
@@ -475,4 +519,37 @@ func (l *ExternalLexer) token() (Token, bool) {
 		lexerLookaheadEndByte: lookaheadEndByte,
 		lexFlags:              lexFlagIf(l.didGetColumn, tokenFlagDependsOnColumn),
 	}, true
+}
+
+// atEOF reports whether the cursor is at the end of the source. It records no
+// read, as C's lexer->eof(lexer) reads no character.
+func (l *ExternalLexer) atEOF() bool { return l.pos >= len(l.source) }
+
+// cLookahead is the lookahead as C sees it: -1 (TS_DECODE_ERROR) for a byte that
+// is not valid UTF-8, where Lookahead returns U+FFFD.
+func (l *ExternalLexer) cLookahead() int32 {
+	r := l.Lookahead()
+	if r == utf8.RuneError && l.pos < len(l.source) {
+		if _, size := utf8.DecodeRune(l.source[l.pos:]); size == 1 {
+			return -1
+		}
+	}
+	return int32(r)
+}
+
+// atRangeStart is C's is_at_included_range_start for a parse over the whole
+// source: the single range starts at byte 0, and there is none for an empty source.
+func (l *ExternalLexer) atRangeStart() bool { return l.pos == 0 && !l.atEOF() }
+
+func init() {
+	scanmode.SetProbes(
+		func(lexer any) bool { el, ok := lexer.(*ExternalLexer); return ok && el.atEOF() },
+		func(lexer any) int32 {
+			if el, ok := lexer.(*ExternalLexer); ok {
+				return el.cLookahead()
+			}
+			return int32(lexer.(interface{ Lookahead() rune }).Lookahead())
+		},
+		func(lexer any) bool { el, ok := lexer.(*ExternalLexer); return ok && el.atRangeStart() },
+	)
 }

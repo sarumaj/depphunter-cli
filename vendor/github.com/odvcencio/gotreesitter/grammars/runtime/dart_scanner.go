@@ -3,9 +3,8 @@
 package grammarruntime
 
 import (
-	"unicode"
-
 	gotreesitter "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/internal/scanmode"
 )
 
 // External token indexes for the dart grammar.
@@ -44,14 +43,38 @@ var dartDefaultSymTable = [dartTokenCount]gotreesitter.Symbol{
 	dartSymDocBlockComment,
 }
 
-var dartExternalSymbolNames = []string{
-	"_template_chars_double",
-	"_template_chars_single",
-	"_template_chars_double_single",
-	"_template_chars_single_single",
-	"_template_chars_raw_slash",
-	"_block_comment",
-	"_documentation_block_comment",
+// dartExternalScannerSpec records the upstream scanner-source contract for
+// this port. Its Externals list is also the positional binding source.
+var dartExternalScannerSpec = ExternalScannerSpec{
+	Language:       "dart",
+	UpstreamRepo:   "https://github.com/UserNobody14/tree-sitter-dart",
+	UpstreamCommit: "be07cf7118d3dba06236a3f19541685a68209934",
+	SourceFiles: []ExternalScannerSourceFile{
+		{Path: "src/grammar.json", SHA256: "4014c0bc789f0481f4fcfbba991085dbdce7ff84fbcb17f150c0d204d2626707"},
+		{Path: "src/scanner.c", SHA256: "07a7b7818b175e9460523e705dd88d20f7b5141bac95c593d4426e6d52284996"},
+	},
+	Externals: []string{
+		"_template_chars_double",
+		"_template_chars_single",
+		"_template_chars_double_single",
+		"_template_chars_single_single",
+		"_template_chars_raw_slash",
+		"_block_comment",
+		"_documentation_block_comment",
+	},
+}
+
+func init() {
+	RegisterExternalScannerSpec(dartExternalScannerSpec)
+	// Checked against the pinned C scanner (cgo_harness scandiff, 200,000 calls); no mode.
+	scanmode.RegisterScanner(DartExternalScanner{}, nil, false, func(v any) (any, []byte, bool) {
+		s := v.(DartExternalScanner)
+		s.externalToToken = append([]int(nil), s.externalToToken...)
+		return s, scannerKey(s.symbols[:], s.externalToToken), true
+	}, func(left, right any) bool {
+		a, b := left.(DartExternalScanner), right.(DartExternalScanner)
+		return scannerConfigEqual(a.symbols[:], b.symbols[:], a.externalToToken, b.externalToToken)
+	})
 }
 
 // DartExternalScanner implements gotreesitter.ExternalScanner for tree-sitter-dart.
@@ -68,7 +91,7 @@ type DartExternalScanner struct {
 
 func (DartExternalScanner) ExternalScannerForLanguage(lang *gotreesitter.Language) gotreesitter.ExternalScanner {
 	s := DartExternalScanner{symbols: dartDefaultSymTable}
-	s.externalToToken = bindExternalScannerSymbolNames(lang, dartExternalSymbolNames, func(tokenIdx int, sym gotreesitter.Symbol) {
+	s.externalToToken = bindExternalScannerSpec(lang, dartExternalScannerSpec, func(tokenIdx int, sym gotreesitter.Symbol) {
 		s.symbols[tokenIdx] = sym
 	})
 	return s
@@ -94,7 +117,7 @@ func (s DartExternalScanner) Scan(payload any, lexer *gotreesitter.ExternalLexer
 	}
 
 	// Skip whitespace before checking for block comments.
-	for unicode.IsSpace(lexer.Lookahead()) {
+	for cIsSpace(lexer.Lookahead()) {
 		lexer.Advance(true)
 	}
 
@@ -174,15 +197,17 @@ func dartScanTemplates(lexer *gotreesitter.ExternalLexer, validSymbols []bool, s
 }
 
 func dartTemplateResultSymbol(validSymbols []bool, symbols *[dartTokenCount]gotreesitter.Symbol) gotreesitter.Symbol {
+	// C src/scanner.c:72-81 checks enum slots 1, 0, 2, 3 in that order.
+	// Those slots have different names in the grammar's externals list.
 	switch {
-	case dartValid(validSymbols, dartTokTemplateCharsDouble):
-		return symbols[dartTokTemplateCharsDouble]
 	case dartValid(validSymbols, dartTokTemplateCharsSingle):
 		return symbols[dartTokTemplateCharsSingle]
-	case dartValid(validSymbols, dartTokTemplateCharsSingleSingle):
-		return symbols[dartTokTemplateCharsSingleSingle]
-	default:
+	case dartValid(validSymbols, dartTokTemplateCharsDouble):
+		return symbols[dartTokTemplateCharsDouble]
+	case dartValid(validSymbols, dartTokTemplateCharsDoubleSingle):
 		return symbols[dartTokTemplateCharsDoubleSingle]
+	default:
+		return symbols[dartTokTemplateCharsSingleSingle]
 	}
 }
 

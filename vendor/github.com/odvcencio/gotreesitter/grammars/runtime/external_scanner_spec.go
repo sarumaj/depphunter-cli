@@ -1,7 +1,9 @@
 package grammarruntime
 
 import (
-	"sort"
+	"encoding/binary"
+	gotreesitter "github.com/odvcencio/gotreesitter"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -11,6 +13,10 @@ import (
 type ExternalScannerSourceFile struct {
 	Path   string
 	SHA256 string
+}
+
+func scannerConfigEqual(aSymbols, bSymbols []gotreesitter.Symbol, aTokens, bTokens []int) bool {
+	return slices.Equal(aSymbols, bSymbols) && slices.Equal(aTokens, bTokens)
 }
 
 // ExternalScannerSpec records the source contract for a hand-written external
@@ -58,20 +64,6 @@ func LookupExternalScannerSpec(name string) (ExternalScannerSpec, bool) {
 	return cloneExternalScannerSpec(spec), true
 }
 
-// ExternalScannerSpecs returns all registered scanner-source specs, sorted by language.
-func ExternalScannerSpecs() []ExternalScannerSpec {
-	externalScannerSpecRegistry.RLock()
-	defer externalScannerSpecRegistry.RUnlock()
-	out := make([]ExternalScannerSpec, 0, len(externalScannerSpecRegistry.byName))
-	for _, spec := range externalScannerSpecRegistry.byName {
-		out = append(out, cloneExternalScannerSpec(spec))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Language < out[j].Language
-	})
-	return out
-}
-
 func cloneExternalScannerSpec(spec ExternalScannerSpec) ExternalScannerSpec {
 	if len(spec.SourceFiles) > 0 {
 		spec.SourceFiles = append([]ExternalScannerSourceFile(nil), spec.SourceFiles...)
@@ -84,4 +76,17 @@ func cloneExternalScannerSpec(spec ExternalScannerSpec) ExternalScannerSpec {
 
 func normalizeExternalScannerSpecName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// scannerKey encodes both scanner tables with their lengths.
+func scannerKey(symbols []gotreesitter.Symbol, externalToToken []int) []byte {
+	b := binary.AppendUvarint(nil, uint64(len(symbols)))
+	for _, symbol := range symbols {
+		b = binary.AppendUvarint(b, uint64(symbol))
+	}
+	b = binary.AppendUvarint(b, uint64(len(externalToToken)))
+	for _, token := range externalToToken {
+		b = binary.AppendVarint(b, int64(token))
+	}
+	return b
 }

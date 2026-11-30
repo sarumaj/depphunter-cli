@@ -3,6 +3,7 @@ package gotreesitter
 import (
 	"bytes"
 	"fmt"
+	"github.com/odvcencio/gotreesitter/internal/ccore/certified"
 	"strings"
 	"sync"
 	"time"
@@ -268,6 +269,15 @@ type Parser struct {
 	// wall-clock deadline, holds even when the caller never configured
 	// SetTimeoutMicros.
 	fullParseRetryPassesTaken int
+	// retryCut records, for the current public parse operation, the first
+	// cause (ParseStopTimeout or ParseStopCancelled) that kept the parser from
+	// finishing optional retry or fallback work after a tree existed.
+	// retryCutDepth counts nested parse calls so that only the outermost entry
+	// resets the value. The exits stamp the value on the returned tree.
+	// Both fields sit in existing padding (see retryCutCode). The test seam
+	// that observes retry passes lives in the cold sidecar (retryPassObserver).
+	retryCut      retryCutCode
+	retryCutDepth uint8
 	// cRecoverSharedTokenErrorModeLexed records whether the CURRENT shared
 	// token was produced by C-equivalent error-mode lexing (the DFA token
 	// source lexing with the ERROR-state primary because every live stack is
@@ -1809,6 +1819,7 @@ func resetSnippetParser(parser *Parser) {
 		cold.cNodeMemoRetainedCache = nil
 		cold.cNodeMemoCollisions = 0
 	}
+	parser.clearSnippetRootMemo()
 	parser.parseDeadline = time.Time{}
 	parser.parseStoppedReason = ParseStopNone
 	parser.parseRuntimeMemoryBudgetBytes = 0
@@ -1937,8 +1948,10 @@ func (p *Parser) preferRootSymbol(candidate, current Symbol) bool {
 // symbols. If it produces a different token that has valid actions in the
 // current parser state, return it. This handles cases where the per-state
 // lex mode's catch-all consumed input meant for a keyword/comment after
-// reductions changed the parser state.
-func (p *Parser) tryRelexBroadDFA(tok Token, parserState StateID, ts TokenSource) (Token, bool) {
+// reductions changed the parser state. Non-nil readings admit the chosen
+// reading before the lexer is committed to its end; a refusal rolls the lexer
+// back exactly as a candidate rejected here does.
+func (p *Parser) tryRelexBroadDFA(tok Token, parserState StateID, ts TokenSource, readings *stackRelexReadings) (Token, bool) {
 	if p == nil || p.language == nil || ts == nil {
 		return Token{}, false
 	}
@@ -1991,16 +2004,23 @@ func (p *Parser) tryRelexBroadDFA(tok Token, parserState StateID, ts TokenSource
 		}
 		return broadRelexCandidate{token: tok2, extraShift: extraShift}, true
 	}
+	take := func(cand Token) (Token, bool) {
+		if !readings.admit(parserState, cand) {
+			dts.lexer.pos, dts.lexer.row, dts.lexer.col = savedPos, savedRow, savedCol
+			return Token{}, false
+		}
+		return cand, true
+	}
 
 	isImmediate := int(tok.Symbol) < len(p.language.ImmediateTokens) && p.language.ImmediateTokens[tok.Symbol]
 	if isImmediate {
 		if cand, ok := tryAt(int(tok.StartByte), tok.StartPoint.Row, tok.StartPoint.Column); ok {
-			return cand.token, true
+			return take(cand.token)
 		}
 	} else {
 		if cand, ok := tryAt(int(tok.StartByte), tok.StartPoint.Row, tok.StartPoint.Column); ok &&
 			(cand.extraShift || p.sameSurfaceRelexToken(tok, cand.token)) {
-			return cand.token, true
+			return take(cand.token)
 		}
 	}
 
@@ -2012,7 +2032,7 @@ func (p *Parser) tryRelexBroadDFA(tok Token, parserState StateID, ts TokenSource
 	}
 	if skipPos > int(tok.StartByte) {
 		if cand, ok := tryAt(skipPos, tok.StartPoint.Row, skipCol); ok && (isImmediate || cand.extraShift) {
-			return cand.token, true
+			return take(cand.token)
 		}
 	}
 
@@ -2042,7 +2062,7 @@ func (p *Parser) tryRelexBroadDFA(tok Token, parserState StateID, ts TokenSource
 		if skipPos > int(tok.StartByte) {
 			if cand, ok := tryAt(skipPos, skipRow, skipCol); ok &&
 				p.allowStringContentWhitespaceBroadRelex(cand.token.Symbol) {
-				return cand.token, true
+				return take(cand.token)
 			}
 		}
 	}
@@ -2103,11 +2123,55 @@ func (p *Parser) allowStringContentWhitespaceBroadRelex(candidate Symbol) bool {
 	return hasEscBlob && hasHexBlob
 }
 
+// stackRelexReading is one reading of the shared lookahead that a stack has
+// dispatched: the parse state and the token's symbol and byte span.
+type stackRelexReading struct {
+	state      StateID
+	symbol     Symbol
+	start, end uint32
+}
+
+// stackRelexReadings records the readings one stack has dispatched for one
+// shared lookahead. The no-action re-lex steps each verify only that the
+// state has an action for their new symbol, not that dispatching it gets
+// anywhere, so two of them can hand the same span back and forth (for
+// example keyword promotion and the stack-lex-state re-lex) without ever
+// consuming input. Admitting each reading once turns such a cycle into an
+// ordinary no-action dead end. A full list refuses every further reading on
+// purpose: that ends any longer chain and is what guarantees termination.
+// The re-lex helpers ask before they commit the lexer or scanner, so a
+// refused reading leaves the token source where it was.
+type stackRelexReadings struct {
+	n    int
+	seen [8]stackRelexReading
+}
+
+// admit records the reading and reports whether it is new. A nil list admits
+// everything, for callers outside the dispatch loop.
+func (r *stackRelexReadings) admit(state StateID, tok Token) bool {
+	if r == nil {
+		return true
+	}
+	reading := stackRelexReading{state: state, symbol: tok.Symbol, start: tok.StartByte, end: tok.EndByte}
+	for _, seen := range r.seen[:r.n] {
+		if seen == reading {
+			return false
+		}
+	}
+	if r.n == len(r.seen) {
+		return false
+	}
+	r.seen[r.n] = reading
+	r.n++
+	return true
+}
+
 // tryRelexCurrentStateDFA re-lexes from the current token start using the
 // current parser state's DFA lex mode. This helps when a lookahead token was
 // originally lexed under a pre-reduce state, but a reduce chain changes the
-// parser state before the token is consumed.
-func (p *Parser) tryRelexCurrentStateDFA(tok Token, parserState StateID, ts TokenSource) (Token, bool) {
+// parser state before the token is consumed. Non-nil readings admit the reading
+// before the lexer is committed to its end; a refusal rolls the lexer back.
+func (p *Parser) tryRelexCurrentStateDFA(tok Token, parserState StateID, ts TokenSource, readings *stackRelexReadings) (Token, bool) {
 	if p == nil || p.language == nil || ts == nil || tok.NoLookahead {
 		return Token{}, false
 	}
@@ -2154,7 +2218,8 @@ func (p *Parser) tryRelexCurrentStateDFA(tok Token, parserState StateID, ts Toke
 		return Token{}, false
 	}
 	actionIdx := p.lookupActionIndex(parserState, tok2.Symbol)
-	if actionIdx == 0 || int(actionIdx) >= len(p.language.ParseActions) || len(p.language.ParseActions[actionIdx].Actions) == 0 {
+	if actionIdx == 0 || int(actionIdx) >= len(p.language.ParseActions) || len(p.language.ParseActions[actionIdx].Actions) == 0 ||
+		!readings.admit(parserState, tok2) {
 		dts.lexer.pos, dts.lexer.row, dts.lexer.col = savedPos, savedRow, savedCol
 		return Token{}, false
 	}
@@ -3182,7 +3247,7 @@ func (p *Parser) incrementalTokenSourceFreshFullParse(source []byte, ts TokenSou
 
 func (p *Parser) parseIncrementalInternalWithMergePerKeyOverride(source []byte, oldTree *Tree, ts TokenSource, timing *incrementalParseTiming, maxMergePerKeyOverride int, retryAcceptedError bool) (*Tree, error) {
 	// Fast path: unchanged source and no recorded edits.
-	if canReuseUnchangedTree(source, oldTree, p.language, p.included) {
+	if canReuseUnchangedTree(source, oldTree, p.language, p.included) && (p.ccoreNeverServes() || !certified.EverActive() || p.ccoreUnchangedTreeAllowed(oldTree, underlyingDFATokenSource(ts) != nil)) {
 		return oldTree.retainUnchangedIncrementalResult(), nil
 	}
 	if incr.RequiresFreshWorkLimits(p.parseWorkLimits.NodeLimit, p.parseWorkLimits.IterationLimit, p.parseWorkLimits.StackDepthLimit) {
@@ -3274,6 +3339,15 @@ func (p *Parser) parseIncrementalInternalWithMergePerKeyOverride(source []byte, 
 		}
 		return p.incrementalTokenSourceFreshFullParse(source, ts, timing), nil
 	}
+	// A custom stream that exhausted the old parse's stacks can leave
+	// stateful recovery nodes outside the last accepted parse frontier.
+	if oldTree != nil && oldTree.rawParseStopReason() == ParseStopNoStacksAlive && underlyingDFATokenSource(ts) == nil {
+		if timing != nil {
+			timing.reuseUnsupported = true
+			timing.reuseUnsupportedReason = "old_token_source_no_stacks"
+		}
+		return p.incrementalTokenSourceFreshFullParse(source, ts, timing), nil
+	}
 	if tokenSourceUsesLanguageExternalScanner(ts) && oldTree != nil && oldTree.RootNode() != nil && oldTree.RootNode().HasError() &&
 		!languageSupportsIncrementalReuseFromErrorTree(p.language) {
 		if timing != nil {
@@ -3346,13 +3420,24 @@ func (p *Parser) parseIncrementalInternalWithMergePerKeyOverride(source []byte, 
 
 	var reuse *reuseCursor
 	p.reuseCursor.disableLeadingSplice = p.disableLeadingRunSplice
+	// The transferred small proof covers the ordinary DFA stream. A custom
+	// factory or included-range wrapper may transform dispatch independently
+	// of the underlying DFA's primitive read receipt; retain its verifier.
+	_, defaultDFATokenSource := ts.(*dfaTokenSource)
+	smallProducerStacks := fullParseInitialMaxStacks(p.language, p.maxConflictWidth, source)
+	smallProducerMerge := p.resolveParseMergePerKeyCap(source, nil, 0)
+	smallProducerSchedule := p.defaultReuseProducerSchedule(ts, source, smallProducerStacks, smallProducerMerge,
+		smallProducerStacks, 0, maxMergePerKeyOverride, fullParseUsesDeterministicExternalConflicts(p.language))
+	p.reuseCursor.smallFreshShadowArtifact = p.language != nil && p.language.SmallSourceReuseAuthority.Matches(p.language)
+	p.reuseCursor.smallFreshReuseAllowed = !p.admissionCandidateRouteEnabled() && defaultDFATokenSource && p.reparseFactory == nil && smallProducerSchedule != 0 && p.smallIdentifierReuseAdmission(source, oldTree, ts)
+	p.reuseCursor.shadowWouldCertify = false
 	p.reuseCursor.cEquivalentReuse = legacyReuseReadsEligible(underlyingDFATokenSource(ts), source)
 	if timing != nil {
 		reuseStart := time.Now()
-		reuse = p.reuseCursor.reset(oldTree, source, &p.reuseScratch)
+		reuse = p.reuseCursor.reset(oldTree, source, &p.reuseScratch, smallProducerSchedule)
 		timing.reuseNanos += time.Since(reuseStart).Nanoseconds()
 	} else {
-		reuse = p.reuseCursor.reset(oldTree, source, &p.reuseScratch)
+		reuse = p.reuseCursor.reset(oldTree, source, &p.reuseScratch, smallProducerSchedule)
 	}
 	// The compact projection can publish trailing-padding spans differently
 	// from a reused native tree. Read certificates do not prove that geometry.
@@ -3372,7 +3457,7 @@ func (p *Parser) parseIncrementalInternalWithMergePerKeyOverride(source []byte, 
 		}
 	}
 	incrementalMaxStacks := 0
-	if (reuse != nil && reuse.cEquivalentReuse && reuse.oldRecoveryCertified && !reuse.unprovenReuse && incr.RequiresFreshResult(len(source))) || (p.language != nil && p.language.Name == "python") {
+	if (reuse != nil && reuse.cEquivalentReuse && reuse.oldRecoveryCertified && !reuse.unprovenReuse && reuse.freshScheduleReuse) || (p.language != nil && p.language.Name == "python") {
 		// Match the fresh first pass. A wider reuse pass can select a
 		// different branch when the fresh parse widens only after an error.
 		incrementalMaxStacks = fullParseInitialMaxStacks(p.language, p.maxConflictWidth, source)
@@ -3391,7 +3476,7 @@ func (p *Parser) parseIncrementalInternalWithMergePerKeyOverride(source []byte, 
 		freshCap := p.resolveParseMergePerKeyCap(source, nil, maxMergePerKeyOverride)
 		maxMergePerKeyOverride = incr.FreshVerifiedMergeOverride(maxMergePerKeyOverride, freshCap, customStream, spanChangingEdit)
 	}
-	deterministicExternalConflicts := reuse != nil && reuse.cEquivalentReuse && incr.RequiresFreshResult(len(source)) && fullParseUsesDeterministicExternalConflicts(p.language)
+	deterministicExternalConflicts := reuse != nil && reuse.cEquivalentReuse && reuse.freshScheduleReuse && fullParseUsesDeterministicExternalConflicts(p.language)
 	tree := p.parseInternal(source, ts, reuse, oldTree, arenaClass, timing, incrementalMaxStacks, 0, maxMergePerKeyOverride, deterministicExternalConflicts)
 	if tree != nil && reuse != nil {
 		tree.ensureParseRuntime().IncrementalOldTreeReuseRoute = true
@@ -3439,12 +3524,36 @@ func (p *Parser) parseIncrementalInternalWithMergePerKeyOverride(source []byte, 
 		uncertifiedScanner := underlyingDFATokenSource(ts) != nil && !legacyReuseReadsEligible(underlyingDFATokenSource(ts), source)
 		budgetRetry := tree != nil && (tree.rawParseStopReason() == ParseStopReuseBudget || tree.rawParseStopReason() == ParseStopMemoryBudget)
 		if tree != nil && tree.arena != nil {
-			tree.arena.legacyIncrementalReuseCertified = reuse.certifiesIncrementalResult(tree, p, source, maxMergePerKeyOverride)
+			wouldCertify := reuse.certifiesIncrementalResult(tree, p, source, maxMergePerKeyOverride)
+			reuse.shadowWouldCertify = reuse.smallFreshReuse && wouldCertify
+			tree.arena.legacyIncrementalReuseCertified = wouldCertify && !reuse.smallFreshReuse
+			if reuse.smallFreshReuse && wouldCertify && tree != oldTree {
+				// Authenticate the public result after deferred compatibility work.
+				// A successful transfer carries the same producer policy into the
+				// next edit; it does not pretend that a fresh verifier ran.
+				p.normalizeReturnedIncrementalTree(tree, oldTree, source)
+				tree.ensureResultCompatibility()
+				complete := reuse.certifiesIncrementalResult(tree, p, source, maxMergePerKeyOverride)
+				key := incr.TransferNativeReuseProducer(
+					oldTree.arena.legacyReuseReads.DefaultProducerSchedule(len(oldTree.source)), smallProducerSchedule,
+					complete, tree.rawParseRuntime().SourceLen == uint32(len(source)) && tree.root.EndByte() == uint32(len(source)))
+				if key != 0 {
+					tree.arena.legacyReuseReads.CertifyDefaultProducer(key)
+					tree.arena.legacyIncrementalReuseCertified = tree.arena.legacyReuseReads.DefaultProducerSchedule(len(source)) == key
+					if tree.arena.legacyIncrementalReuseCertified {
+						incr.ObserveReuse(p, source, oldTree, tree, nil, true, true, true)
+					}
+				}
+			}
 		}
+		// Ordinary DFA entries verify the selected error result after their
+		// pending base-merge retry. Defer only the additional small-mode
+		// check, and reconfirm eligibility after compatibility observations.
 		if tree != nil && tree != oldTree && !budgetRetry &&
 			(underlyingDFATokenSource(ts) != nil || p.reparseFactory != nil) &&
 			!tree.hasCertifiedIncrementalReuse() &&
-			(oldErrorFrontier || newWholeDocumentError || newErrorFrontier || stateMismatch || spanChangingEdit || uncertifiedScanner) {
+			(oldErrorFrontier || newWholeDocumentError || newErrorFrontier || stateMismatch || spanChangingEdit || uncertifiedScanner ||
+				(reuse.smallFreshReuse && (!pendingAcceptedErrorRetry || incrementalAcceptedErrorBaseMergeCap(p, tree, source) == 0))) {
 			var err error
 			tree, err = p.verifyIncrementalFreshResult(source, oldTree, ts, tree, timing)
 			if err != nil {
@@ -3753,10 +3862,17 @@ const incrementalMissingEditForLengthChangeReason = "missing_edit_for_length_cha
 // ranges as the parser. Empty ranges select no bytes, so both sides skip them.
 // Tree.Edit moves the old tree ranges, so a caller that sets the edited ranges
 // again keeps incremental reuse.
+//
+// One case is not skipped: a tree whose stored ranges are all empty covers no
+// bytes of the source, so it does not match a parser with no ranges, which
+// covers all of it (C compares the stored and the parser ranges as given).
 func includedRangesMatchTree(oldTree *Tree, included []Range) bool {
 	var old []Range
 	if oldTree != nil {
 		old = oldTree.includedRanges
+	}
+	if len(old) != 0 && len(included) == 0 && allRangesEmpty(old) {
+		return false
 	}
 	i, j := 0, 0
 	for {
@@ -3775,6 +3891,16 @@ func includedRangesMatchTree(oldTree *Tree, included []Range) bool {
 		i++
 		j++
 	}
+}
+
+// allRangesEmpty reports whether every range selects no bytes.
+func allRangesEmpty(ranges []Range) bool {
+	for _, r := range ranges {
+		if r.EndByte > r.StartByte {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Parser) logf(kind ParserLogType, format string, args ...any) {
@@ -3895,7 +4021,7 @@ func captureParseScratchStats(parseRuntime *ParseRuntime, scratch *parserScratch
 		arena.legacyNoPolicyPruning = !scratch.merge.policyPruned
 	}
 	parseRuntime.ScratchBytesAllocated = scratch.allocatedBytes()
-	parseRuntime.TransientScratchBytesAllocated = scratch.transientParents.allocatedBytes + scratch.transientChildren.allocatedBytes
+	parseRuntime.TransientScratchBytesAllocated = scratch.transientParents.allocatedBytes + scratch.transientParents.seen.Bytes() + scratch.transientChildren.allocatedBytes
 	parseRuntime.ScratchBaselineBytes = scratch.budgetBaselineBytes
 	parseRuntime.EntryScratchBytesAllocated = scratch.entries.allocatedBytes
 	parseRuntime.EntryScratchPeak = uint64(scratch.entries.peakEntriesUsed())
@@ -4965,10 +5091,10 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 		p.logf(ParserLogParse, "start len=%d incremental=%t", len(source), reuse != nil || oldTree != nil)
 	}
 	deferParentLinks := reuse == nil && oldTree == nil
-	scratch := acquireParserScratch()
+	scratch := acquireParserScratchForSource(len(source), p)
 	transientReduceParents := p.configureParseScratch(scratch, source, reuse, oldTree, arenaClass, deferParentLinks)
 	scratch.merge.gssOwner = &scratch.gss
-	defer releaseParserScratch(scratch, deferParentLinks)
+	defer releaseParserScratchForParser(scratch, deferParentLinks, p)
 	prevReduceScratch := p.reduceScratch
 	prevMergeScratch := p.mergeScratch
 	prevGoCompatFrames := p.goCompatFrames
@@ -5240,7 +5366,9 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 	var pendingTraceActionCount int
 	var pendingTraceAction ParseAction
 	drainPendingForkStacks := func() {
-		if len(p.pendingForkStacks) == 0 || (!faithfulCapOneMergeEnabled(p.mergeScratch) && !(p.crecoveryEnteredErrorState && p.emptyExternalRecoveryEnabled())) {
+		// Existing faithful/recovery admission is unchanged. Other packed
+		// continuations publish only for an exact certified grammar artifact.
+		if len(p.pendingForkStacks) == 0 || (!p.language.legacyReductionContinuationsCertified && !faithfulCapOneMergeEnabled(p.mergeScratch) && !(p.crecoveryEnteredErrorState && p.emptyExternalRecoveryEnabled())) {
 			return
 		}
 		pendingCount := len(p.pendingForkStacks)
@@ -5565,18 +5693,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 		// hasError=false is definitionally C-correct.
 		if tree != nil && p.crecoveryEnteredErrorState && stopReason == ParseStopAccepted {
 			if root := tree.root; root != nil && root.endByte >= expectedEOFByte {
-				hasError := reconcileStaleHasErrorFlagsWithMissing(root, 0, p.retainExternalFallbackMissingFlags)
-				hiddenMissing := !hasError && retainedHiddenMissingFlags(root, p.language, arena)
-				hasError = hasError || hiddenMissing
-				if hasError {
-					root.setHasError(true)
-					tree.resultErrorSummary = resultErrorSummaryPresent
-					if hiddenMissing {
-						tree.resultErrorSummary = resultErrorSummaryHiddenMissing
-					}
-				} else {
-					tree.resultErrorSummary = resultErrorSummaryClean
-				}
+				p.reconcileAcceptedResultErrors(tree, root, arena)
 			}
 		}
 		// Env-gated (GOT_DEBUG_RECOVERY_INCREMENTAL_COST=1) one-line summary of the
@@ -5752,6 +5869,10 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 		workCountTopologyRecordInitialVersion(&stacks[0]) // work-count-assembly: topology initial-version seam
 	}
 	caps := p.configureParseCaps(source, reuse, arenaClass, scratch, maxStacksOverride, maxNodesOverride, maxMergePerKeyOverride)
+	if reuse == nil && oldTree == nil {
+		arena.legacyReuseReads.CertifyDefaultProducer(p.defaultReuseProducerSchedule(ts, source, caps.maxStacks, caps.mergePerKeyCap,
+			maxStacksOverride, maxNodesOverride, maxMergePerKeyOverride, deterministicExternalConflicts))
+	}
 	workCountResolveParseAttempt(
 		workCountAttempt,
 		caps.maxStacks,
@@ -5807,8 +5928,23 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 	tryMissingSingleShift := func(stackIndex int, s *glrStack, currentState StateID) bool {
 		return missingShift.tryInsert(p, source, stackIndex, s, currentState, tok, ts, &nodeCount, arena, scratch, trackChildErrors)
 	}
+	var widerReadings []widerStackReading
 
 	for iter := 0; iter < maxIter; iter++ {
+		if len(widerReadings) > 0 {
+			if wide, ok := reviveWiderStackReading(stacks, widerReadings, func(r widerStackReading) (Token, bool) {
+				return p.widerOwnLexModeToken(source, r.state, r.tok, r.from, r.lexedIn, r.elected, lexicalReadSpan, dts)
+			}); ok {
+				if p.glrTrace {
+					fmt.Printf("  WIDER-REVIVE: sym=%d [%d-%d]\n", wide.Symbol, wide.StartByte, wide.EndByte)
+				}
+				tok = wide
+				needToken = false
+				dts.lexer.pos, dts.lexer.row, dts.lexer.col = int(wide.EndByte), wide.EndPoint.Row, wide.EndPoint.Column
+				workCountRefreshConvergenceLookahead(tok)
+			}
+			widerReadings = widerReadings[:0]
+		}
 		reusedLookaheadThisPass := !needToken
 		passStartTokensConsumed := perfTokensConsumed
 		if reason := p.parseStopReasonNow(); parseStopReasonIsTerminal(reason) {
@@ -6474,6 +6610,23 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 			if relexKeyword(currentState) {
 				stackRelexActive = true
 			}
+			ownReading := false
+			ownReadingRetries := 0
+			if !stackRelexActive && len(stacks) > 1 {
+				ownTok, ok, wider := p.ownLexModeToken(source, currentState, tok, s.byteOffset, lexicalReadSpan, dts)
+				if ok {
+					if p.glrTrace {
+						fmt.Printf("  stack[%d] OWN-LEX: sym=%d -> sym=%d [%d-%d] in state=%d\n",
+							si, tok.Symbol, ownTok.Symbol, ownTok.StartByte, ownTok.EndByte, currentState)
+					}
+					tok = ownTok
+					stackRelexActive = true
+					ownReading = true
+				} else if wider && len(p.included) == 0 {
+					lexedIn, elected := dts.electedScan(tok)
+					widerReadings = append(widerReadings, widerStackReading{stack: si, state: currentState, depth: s.depth(), from: s.byteOffset, tok: tok, lexedIn: lexedIn, elected: elected})
+				}
+			}
 			noteStopDiagnosticStack(s)
 			packedVersionReductionSteps := 0
 			packedVersionMinDepth := s.depth()
@@ -6488,6 +6641,8 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 			// index and shared across every live stack, so it cannot tell
 			// this stack's rescue from a sibling stack's unrelated one.
 			zeroWidthRescueBudget := maxConsecutiveZeroWidthTokens
+			var relexReadings stackRelexReadings
+			relexReadings.admit(currentState, tok)
 		retryAction:
 			if packedVersionOrder {
 				// A transaction can append reduction versions and then remove its
@@ -6705,7 +6860,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 				}
 				if tok.Symbol == 0 {
 					if sameState {
-						if reTok, ok := p.tryRelexCurrentStateDFA(tok, currentState, ts); ok {
+						if reTok, ok := p.tryRelexCurrentStateDFA(tok, currentState, ts, &relexReadings); ok {
 							tok = reTok
 							workCountRefreshConvergenceLookahead(tok)
 							needToken = false
@@ -6789,7 +6944,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 					continue
 				}
 				if canRelexNoLiveAction {
-					if reTok, ok := p.tryRelexSingleParserState(tok, currentState, ts, stacks, scratch); ok {
+					if reTok, ok := p.tryRelexSingleParserState(tok, currentState, ts, stacks, scratch, &relexReadings); ok {
 						tok = reTok
 						workCountRefreshConvergenceLookahead(tok)
 						needToken = false
@@ -6801,7 +6956,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 					}
 				}
 				if sameState {
-					if reTok, ok := p.tryRelexCurrentStateDFA(tok, currentState, ts); ok {
+					if reTok, ok := p.tryRelexCurrentStateDFA(tok, currentState, ts, &relexReadings); ok {
 						tok = reTok
 						workCountRefreshConvergenceLookahead(tok)
 						needToken = false
@@ -6811,7 +6966,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 						}
 						goto retryAction
 					}
-					if reTok, ok := p.tryRelexBroadDFA(tok, currentState, ts); ok {
+					if reTok, ok := p.tryRelexBroadDFA(tok, currentState, ts, &relexReadings); ok {
 						tok = reTok
 						workCountRefreshConvergenceLookahead(tok)
 						needToken = false
@@ -6839,7 +6994,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 				// silently accepting it — see
 				// TestOpportunisticTopLevelResyncDoesNotLiftNestedDeclarationStarts/java_import_inside_malformed_method.
 				if len(stacks) == 1 && !p.resyncTopLevelLanguage() && !p.errorCostCompetitionEnabled() {
-					switch p.tryOpportunisticTopLevelResyncRecovery(source, s, tok, &nodeCount, arena, &scratch.entries, &scratch.gss, trackChildErrors) {
+					switch p.tryResyncErrorRecoveryMode(source, s, tok, &nodeCount, arena, &scratch.entries, &scratch.gss, trackChildErrors, true, dts) {
 					case resyncRetry:
 						currentState = s.top().state
 						needToken = false
@@ -6885,7 +7040,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 					// re-enters the external scanner for a zero-width probe
 					// scoped to this one stack, restored before it returns on
 					// every path.
-					if reTok, newState, ok := p.relexTokenForStackLexState(source, currentState, tok, lexicalReadSpan, dts, s, &nodeCount, arena, scratch, trackChildErrors, &zeroWidthRescueBudget); ok {
+					if reTok, newState, ok := p.relexTokenForStackLexState(source, currentState, tok, lexicalReadSpan, dts, s, &nodeCount, arena, scratch, trackChildErrors, &zeroWidthRescueBudget); ok && (newState != currentState || relexReadings.admit(currentState, reTok)) {
 						if p.glrTrace {
 							fmt.Printf("  stack[%d] C-STACK-RELEX: sym=%d -> sym=%d [%d-%d] in state=%d -> state=%d\n",
 								si, tok.Symbol, reTok.Symbol, reTok.StartByte, reTok.EndByte, currentState, newState)
@@ -6971,7 +7126,7 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 					// different, action-bearing symbol at the identical byte
 					// span, so a stack that genuinely has no other reading is
 					// killed exactly as before.
-					if reTok, newState, ok := p.relexTokenForStackLexState(source, currentState, tok, lexicalReadSpan, dts, s, &nodeCount, arena, scratch, trackChildErrors, &zeroWidthRescueBudget); ok {
+					if reTok, newState, ok := p.relexTokenForStackLexState(source, currentState, tok, lexicalReadSpan, dts, s, &nodeCount, arena, scratch, trackChildErrors, &zeroWidthRescueBudget); ok && (newState != currentState || relexReadings.admit(currentState, reTok)) {
 						if p.glrTrace {
 							fmt.Printf("  stack[%d] STACK-RELEX: sym=%d -> sym=%d [%d-%d] in state=%d -> state=%d\n",
 								si, tok.Symbol, reTok.Symbol, reTok.StartByte, reTok.EndByte, currentState, newState)
@@ -7318,6 +7473,22 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 					ns := time.Since(actionKindStart).Nanoseconds()
 					actionTiming.actionSingleReduceNanos += ns
 					recordActionTiming(currentState, tok.Symbol, actions, ambiguityActionSingleReduce, ns)
+				}
+				// C keeps a version's lookahead through its reductions
+				// (ts_parser__advance, C/parser.c:1720-1745). A stack on its
+				// own reading goes on with it here: the shared token is
+				// restored before the next dispatch, and this stack would
+				// read again in its post-reduction state. The retry skips the
+				// loop's per-iteration limit checks, so it is bounded like a
+				// reduce chain: a zero-child reduction back into the same state
+				// would otherwise retry forever.
+				if ownReading && ownReadingRetries < maxConsecutivePrimaryReduces {
+					s = &stacks[si]
+					if !s.dead && !s.accepted && !s.shifted && !s.cPaused {
+						ownReadingRetries++
+						currentState = s.top().state
+						goto retryAction
+					}
 				}
 			} else {
 				switch act.Type {
@@ -8094,7 +8265,7 @@ func (p *Parser) configureParseCaps(source []byte, reuse *reuseCursor, arenaClas
 	}
 	mergePerKeyCap := p.resolveParseMergePerKeyCap(source, reuse, maxMergePerKeyOverride)
 	scratch.merge.perKeyCap = mergePerKeyCap
-	scratch.merge.faithfulCapOne = (reuse == nil || (reuse.cEquivalentReuse && incr.RequiresFreshResult(len(source)))) &&
+	scratch.merge.faithfulCapOne = (reuse == nil || (reuse.cEquivalentReuse && reuse.freshScheduleReuse)) &&
 		mergePerKeyCap == 1 &&
 		((p.language != nil && p.language.FullParseGSSConvergenceEnabled) ||
 			parseMaxMergePerKeyEnvConfigured() ||
@@ -8103,7 +8274,7 @@ func (p *Parser) configureParseCaps(source []byte, reuse *reuseCursor, arenaClas
 	// stack. Preserve that convergence after recovery makes error cost
 	// relevant. Otherwise, separate Go stacks fork each history at each
 	// conflict in the valid suffix. This behavior can grow quadratically.
-	scratch.merge.recoveryCapOneConvergence = (reuse == nil || (reuse.cEquivalentReuse && incr.RequiresFreshResult(len(source)))) &&
+	scratch.merge.recoveryCapOneConvergence = (reuse == nil || (reuse.cEquivalentReuse && reuse.freshScheduleReuse)) &&
 		mergePerKeyCap == 1 &&
 		p.errorCostCompetitionEnabled()
 
@@ -8138,7 +8309,7 @@ func (p *Parser) configureParseCaps(source []byte, reuse *reuseCursor, arenaClas
 // required policy.
 func (p *Parser) resolveParseMergePerKeyCap(source []byte, reuse *reuseCursor, maxMergePerKeyOverride int) int {
 	// Certified reuse preserves fresh dispatch, including its survivor policy.
-	if reuse != nil && reuse.cEquivalentReuse && incr.RequiresFreshResult(len(source)) {
+	if reuse != nil && reuse.cEquivalentReuse && reuse.freshScheduleReuse {
 		reuse = nil
 	}
 	mergePerKeyCap := effectiveParseMergePerKeyCap(p.language, parseMaxMergePerKeyValue(), reuse != nil, len(source))
@@ -8367,6 +8538,9 @@ func (p *Parser) checkpointTransientScratch(stacks []glrStack, scratch *parserSc
 		len(stacks) != 1 || stacks[0].dead || stacks[0].gss.head != nil || len(stacks[0].entries) == 0 ||
 		len(p.pendingForkStacks) != 0 || len(p.pendingFrontierForkStacks) != 0 ||
 		scratch.reduce.transientParents == nil || scratch.reduce.transientChildren == nil ||
+		// cMergeErrorChildren shares recovery ERROR child arrays across a chain,
+		// so this pass's in-place writes must stay off once recovery has entered
+		// the error state.
 		scratch.audit.enabled || scratch.audit.equivEnabled || p.crecoveryEnteredErrorState {
 		return ParseStopNone
 	}
@@ -8439,6 +8613,56 @@ func allParseStacksDead(stacks []glrStack) bool {
 		}
 	}
 	return true
+}
+
+// widerStackReading records, at dispatch start and before the stack reduced,
+// where a stack might read the shared lookahead tok wider with its own lex
+// mode. The reading itself is scanned only if every stack dies.
+type widerStackReading struct {
+	stack int
+	state StateID
+	depth int
+	from  uint32
+	tok   Token
+	// lexedIn and elected are dts.electedScan(tok), kept because the
+	// election cache may have moved on by the time every stack is dead.
+	lexedIn StateID
+	elected bool
+}
+
+// reviveWiderStackReading handles the one case lockstep lexing cannot: the
+// shared token killed every stack, but some stack's own lex mode had read a
+// longer token (C++ `i[] >> 8`: the election picks the template `>` and the
+// `>>` version dies). C lexes each version separately, so that version would
+// have lived. When every stack is dead, it reads each record still at its
+// state and depth with read, revives the stacks whose reading matches the
+// first one found, and returns that reading as the next lookahead.
+func reviveWiderStackReading(stacks []glrStack, readings []widerStackReading, read func(widerStackReading) (Token, bool)) (Token, bool) {
+	if !allParseStacksDead(stacks) {
+		return Token{}, false
+	}
+	var chosen Token
+	found := false
+	for _, r := range readings {
+		if r.stack >= len(stacks) {
+			continue
+		}
+		s := &stacks[r.stack]
+		if s.depth() != r.depth || s.top().state != r.state {
+			continue
+		}
+		wide, ok := read(r)
+		if !ok {
+			continue
+		}
+		if !found {
+			chosen, found = wide, true
+		} else if !tokensSameLexForGLRCandidate(wide, chosen) {
+			continue
+		}
+		s.dead = false
+	}
+	return chosen, found
 }
 
 func allLiveUnacceptedStacksShifted(stacks []glrStack) bool {
@@ -8862,7 +9086,11 @@ func (p *Parser) updateCurrentRelexParserStateTokenSource(ts TokenSource, stacks
 	return true
 }
 
-func (p *Parser) tryRelexSingleParserState(tok Token, state StateID, ts TokenSource, stacks []glrStack, scratch *parserScratch) (Token, bool) {
+// tryRelexSingleParserState re-reads tok for one parser state through the
+// external scanner and returns a zero-width shift that state takes. Non-nil
+// readings admit the result before the scanner checkpoint is committed; a
+// refusal rolls the token source back like any rejected probe.
+func (p *Parser) tryRelexSingleParserState(tok Token, state StateID, ts TokenSource, stacks []glrStack, scratch *parserScratch, readings *stackRelexReadings) (Token, bool) {
 	stateful, statefulOK := ts.(parserStateTokenSource)
 	relexer, relexerOK := ts.(tokenSourceRelexer)
 	dts := underlyingDFATokenSource(ts)
@@ -8898,7 +9126,8 @@ func (p *Parser) tryRelexSingleParserState(tok Token, state StateID, ts TokenSou
 		return Token{}, false
 	}
 	actions := p.language.ParseActions[actionIndex].Actions
-	if len(actions) != 1 || actions[0].Type != ParseActionShift || actions[0].Extra || actions[0].State == 0 || actions[0].State == state {
+	if len(actions) != 1 || actions[0].Type != ParseActionShift || actions[0].Extra || actions[0].State == 0 || actions[0].State == state ||
+		!readings.admit(state, next) {
 		restoreRejectedProbe()
 		return Token{}, false
 	}
@@ -8994,9 +9223,10 @@ func (p *Parser) applyExtraShiftAction(s *glrStack, currentState StateID, act Pa
 	if isMissing {
 		leaf.setMissing(true)
 		leaf.setHasError(true)
+		p.retainExternalFallbackMissingFlags = true
 		if tok.missingDependencyExact() {
 			dependency, exact := p.missingNodeDependencyFromToken(tok)
-			if !exact || !arena.setMissingNodeDependency(leaf, dependency) {
+			if !exact || !arena.setNewMissingNodeDependency(leaf, dependency) {
 				leaf.setDirty(true)
 			}
 		}
@@ -9978,4 +10208,78 @@ func classifyConflictShape(actions []ParseAction) (rrConflict, rsConflict bool) 
 		return false, true
 	}
 	return reduceCount >= 2, false
+}
+
+// defaultReuseProducerSchedule adapts private parser/source facts to the
+// internal positive receipt. Pointer-and-length identity authenticates the
+// exact lexer buffer without a document scan. Full Parse may install its own
+// DFA rebuild factory, so producer eligibility does not infer anything from a
+// nil/non-nil factory alone.
+func (p *Parser) defaultReuseProducerSchedule(ts TokenSource, source []byte, stacks, merge, stacksOverride, nodesOverride, mergeOverride int, deterministicExternal bool) uint16 {
+	d, exact := ts.(*dfaTokenSource)
+	facts := incr.DefaultProducerFacts{ExactDFA: exact, MaxStacks: stacks, MergePerKey: merge, ArtifactCapability: p != nil && p.language != nil && p.language.SmallSourceReuseAuthority.Matches(p.language)}
+	if p == nil || !exact || d == nil || d.lexer == nil {
+		return 0
+	}
+	facts.ParserOwnedLexer = d.ownedLexer != nil && d.lexer == d.ownedLexer
+	facts.SourceIdentity = len(d.lexer.source) == len(source) && (len(source) == 0 || &d.lexer.source[0] == &source[0])
+	facts.SameLanguage = p.language != nil && d.language == p.language
+	facts.NoRanges = len(p.included) == 0 && len(d.lexer.includedRanges) == 0
+	facts.DefaultControls = p.MemoryBudgetBytes() == 0 && p.timeoutMicros == 0 && p.cancellationFlag == nil &&
+		!p.parseWorkLimits.configured() && !p.hasActiveParseObservability() && !p.noTreeBenchmarkOnly && !p.noTreeCheckpointBenchmarkOnly &&
+		!p.noResultCompatibilityBenchmarkOnly && !p.recoveryInitialOnly && !p.skipRecoveryReparse
+	initial := fullParseInitialMaxStacks(p.language, p.maxConflictWidth, source)
+	facts.DefaultPolicy = !parseMaxGLRStacksEnvConfigured() && !parseMaxMergePerKeyEnvConfigured() && !parseNodeLimitScaleEnvConfigured() &&
+		!glrFaithfulCapOneMerge && !p.forceCleanRetryPass && !p.retryStructuralTopLevelResync && !p.crecoverySwallowedErrorCheckActive &&
+		p.errorCostCompetition == errorCostCompetitionLanguage(p.language) && d.cRecoveryEnabled == p.errorCostCompetitionEnabled() &&
+		stacks == initial && stacksOverride == initial && nodesOverride == 0 && mergeOverride == 0 &&
+		merge == p.resolveParseMergePerKeyCap(source, nil, 0) && deterministicExternal == fullParseUsesDeterministicExternalConflicts(p.language)
+	return facts.ScheduleKey()
+}
+
+// This preflight only chooses a stricter reuse schedule. The fresh verifier
+// and all producer/read/state/publication guards remain mandatory.
+func (p *Parser) smallIdentifierReuseAdmission(source []byte, old *Tree, ts TokenSource) bool {
+	if old == nil || len(old.edits) != 1 || old.RootNode() == nil {
+		return false
+	}
+	edit := old.edits[0]
+	if edit.StartPoint.Row != edit.OldEndPoint.Row || edit.StartPoint.Row != edit.NewEndPoint.Row {
+		return false
+	}
+	begin, oldEnd, newEnd, ok := incr.IdentifierEditToken(old.source, source, incr.TokenEdit{Start: edit.StartByte, OldEnd: edit.OldEndByte, NewEnd: edit.NewEndByte, Row: edit.StartPoint.Row})
+	if !ok || newEnd == 0 || edit.StartPoint.Column < edit.StartByte-begin {
+		return false
+	}
+	// Anchor in an old byte that survives the edit. Newly inserted suffix
+	// bytes may lie outside the edited old leaf's public span.
+	anchor := begin
+	if edit.StartByte == begin && edit.OldEndByte < oldEnd {
+		anchor = edit.NewEndByte
+	}
+	leaf := old.RootNode().DescendantForByteRange(anchor, anchor+1)
+	if leaf == nil || leaf.ChildCount() != 0 || leaf.HasError() || leaf.IsMissing() || leaf.IsExtra() || leaf.symbol != p.language.KeywordCaptureToken || int(leaf.preGotoState) >= len(p.language.LexModes) {
+		return false
+	}
+	point := Point{Row: edit.StartPoint.Row, Column: edit.StartPoint.Column - (edit.StartByte - begin)}
+	d, exact := ts.(*dfaTokenSource)
+	if !exact || d == nil || d.lexer == nil || !d.tokenInvariantInternalDependenciesForwardOnly() {
+		return false
+	}
+	// Probe isolated lexer copies so admission cannot mutate live read receipts.
+	local, lexer := *d, *d.lexer
+	lexer.reuseReads = nil
+	local.lexer = &lexer
+	mode := p.language.LexModes[leaf.preGotoState].LexStateIndex()
+	budget := tokenInvariantPrimitiveBudget{bytes: 2048, scans: 4}
+	before, _, beforeOK, proved := local.tokenInvariantProbeDFA(old.source, begin, point, mode, &budget)
+	if !proved || !beforeOK || before.Symbol != leaf.symbol || before.StartByte != begin || before.EndByte != oldEnd {
+		return false
+	}
+	after, _, afterOK, proved := local.tokenInvariantProbeDFA(source, begin, point, mode, &budget)
+	if !proved || !afterOK || after.Symbol != before.Symbol || after.StartByte != begin || after.EndByte != newEnd {
+		return false
+	}
+	// Keyword reclassification is outside this bounded identifier filter.
+	return !p.language.keywordLexCouldMatch(old.source, int(begin), int(oldEnd)) && !p.language.keywordLexCouldMatch(source, int(begin), int(newEnd))
 }

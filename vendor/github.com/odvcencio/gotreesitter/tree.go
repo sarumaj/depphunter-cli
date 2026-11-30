@@ -2,12 +2,12 @@ package gotreesitter
 
 import (
 	"fmt"
+	"github.com/odvcencio/gotreesitter/internal/incr"
 	"io"
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/odvcencio/gotreesitter/internal/incr"
+	"sync/atomic"
 )
 
 // Range is a span of source text.
@@ -46,6 +46,9 @@ type Node struct {
 // supertypeMask returns the bit set of hidden supertype ancestors recorded
 // for the node, one bit per supertype symbol (Language.supertypeBit).
 func (n *Node) supertypeMask() uint32 {
+	if views := nodeViews(n); views != nil {
+		return views.supertype(n)
+	}
 	if n == nil || n.ownerArena == nil {
 		return 0
 	}
@@ -829,6 +832,9 @@ func setNodeParentLink(child, parent *Node, index int) {
 }
 
 func nodeParentLink(n *Node) (*Node, int, bool) {
+	if views := nodeViews(n); views != nil {
+		return views.parent(n)
+	}
 	if n == nil {
 		return nil, -1, false
 	}
@@ -981,6 +987,14 @@ func nodeChildCountNoMaterialize(n *Node) int {
 	if n.childIndex > finalChildSidecarIndexBase || n.ownerArena == nil {
 		return len(n.children)
 	}
+	return nodeChildCountWithBacking(n)
+}
+
+// Keep indexed backing dispatch out of the ordinary, inlined child count.
+func nodeChildCountWithBacking(n *Node) int {
+	if views := nodeViews(n); views != nil {
+		return views.childCount(n)
+	}
 	id := int(-n.childIndex - 2)
 	if id < 0 || id >= len(n.ownerArena.finalChildSidecars) {
 		return len(n.children)
@@ -1001,6 +1015,20 @@ func nodeHasFinalChildRefs(n *Node) bool {
 }
 
 func nodeChildEntryAtNoMaterialize(n *Node, i int) (stackEntry, bool) {
+	if n != nil && n.childIndex > finalChildSidecarIndexBase {
+		if uint(i) >= uint(len(n.children)) || n.children[i] == nil {
+			return stackEntry{}, false
+		}
+		child := n.children[i]
+		return newStackEntryNode(child.parseState, child), true
+	}
+	if views := nodeViews(n); views != nil {
+		child := views.child(n, i)
+		if child == nil {
+			return stackEntry{}, false
+		}
+		return newStackEntryNode(child.parseState, child), true
+	}
 	if n == nil || i < 0 {
 		return stackEntry{}, false
 	}
@@ -1028,6 +1056,10 @@ func nodeChildEntryAtNoMaterialize(n *Node, i int) (stackEntry, bool) {
 }
 
 func nodeMaterializeFinalChildRefs(n *Node, reason materializeReason) {
+	if views := nodeViews(n); views != nil {
+		views.children(n)
+		return
+	}
 	if n == nil || n.ownerArena == nil {
 		return
 	}
@@ -1061,6 +1093,9 @@ func nodeMaterializeFinalChildRefs(n *Node, reason materializeReason) {
 }
 
 func nodeMaterializeFinalChildRefAt(n *Node, i int, reason materializeReason) *Node {
+	if views := nodeViews(n); views != nil {
+		return views.child(n, i)
+	}
 	if n == nil {
 		return nil
 	}
@@ -1111,6 +1146,16 @@ func nodeChildCount(n *Node) int {
 }
 
 func nodeChildAtForReason(n *Node, i int, reason materializeReason) *Node {
+	if n != nil && n.childIndex > finalChildSidecarIndexBase {
+		if uint(i) < uint(len(n.children)) {
+			return n.children[i]
+		}
+		return nil
+	}
+	return nodeChildAtWithBacking(n, i, reason)
+}
+
+func nodeChildAtWithBacking(n *Node, i int, reason materializeReason) *Node {
 	if n == nil || i < 0 || i >= nodeChildCountNoMaterialize(n) {
 		return nil
 	}
@@ -1118,6 +1163,9 @@ func nodeChildAtForReason(n *Node, i int, reason materializeReason) *Node {
 }
 
 func nodeChildrenForReason(n *Node, reason materializeReason) []*Node {
+	if views := nodeViews(n); views != nil {
+		return views.children(n)
+	}
 	if n == nil {
 		return nil
 	}
@@ -1126,6 +1174,9 @@ func nodeChildrenForReason(n *Node, reason materializeReason) []*Node {
 }
 
 func nodeFieldIDAt(n *Node, i int) FieldID {
+	if v, ok := nodeViews(n).(nodeFieldBacking); ok {
+		return v.fieldIDAt(n, i)
+	}
 	fieldIDs := n.fieldIDs()
 	if i < 0 || i >= len(fieldIDs) {
 		return 0
@@ -1137,7 +1188,10 @@ func nodeFieldIDAt(n *Node, i int) FieldID {
 type ParseStopReason string
 
 const (
-	ParseStopNone     ParseStopReason = "none"
+	ParseStopNone ParseStopReason = "none"
+	// ParseStopAccepted means the parser accepted a tree. With a timeout set,
+	// that tree can still come from an earlier pass when the timeout cut the
+	// error-recovery retry work short; Tree.RetryStopReason reports that case.
 	ParseStopAccepted ParseStopReason = "accepted"
 	// ParseStopAcceptedPrefix means the parser accepted a tree before real input ended.
 	ParseStopAcceptedPrefix  ParseStopReason = "accepted_prefix"
@@ -1377,13 +1431,32 @@ type RecoveryRuntimeStats struct {
 }
 
 // RecoveryRuntimeAttempts contains attempt-local facts for one parse
-// operation. Use Parser.DebugRecoveryRuntimeAttempts to read this receipt.
+// operation. No build fills it any more: Parser.DebugRecoveryRuntimeAttempts
+// is kept for compatibility and always returns nil.
 type RecoveryRuntimeAttempts []RecoveryRuntimeAttemptStats
 
 // ParseRuntime captures parser-loop diagnostics for a completed tree.
 type ParseRuntime struct {
-	StopReason     ParseStopReason
-	ForestFastPath bool
+	StopReason ParseStopReason
+	// RetryStopReason tells whether a timeout or the cancellation flag kept the
+	// parser from finishing its error-recovery retry passes and the fallback
+	// work that follows them.
+	//
+	// A parse with a timeout (Parser.SetTimeoutMicros, WithParserPoolTimeoutMicros)
+	// may run several retry passes after its first pass. When the timeout
+	// expires between or during those passes, the parse returns the best tree
+	// found so far. StopReason is the stop reason of the pass that produced
+	// that tree (usually ParseStopAccepted), unchanged from before; it does not
+	// say that the retry work was cut short, and the tree can differ from the
+	// tree of a parse that had no timeout. RetryStopReason is ParseStopTimeout
+	// when the timeout cut that work short and ParseStopCancelled when the
+	// cancellation flag did. It is ParseStopNone when there was nothing to cut,
+	// when the work ran to its end, and when it stopped at its fixed pass limit
+	// (that limit does not depend on time). A first pass that times out reports
+	// StopReason ParseStopTimeout and leaves RetryStopReason at ParseStopNone.
+	// ParseForestExperimental runs no retry passes and reports ParseStopNone.
+	RetryStopReason ParseStopReason
+	ForestFastPath  bool
 	// IncrementalAcceptedErrorRetryAttempts records the bounded second
 	// incremental pass used when an accepted, full-span ERROR tree was produced
 	// under the wider incremental merge policy. The retry keeps the edited old
@@ -1393,6 +1466,10 @@ type ParseRuntime struct {
 	// IncrementalAcceptedErrorRetryAdopted is true only when that retry produced
 	// a strictly better tree and replaced the first incremental result.
 	IncrementalAcceptedErrorRetryAdopted bool
+	// The two Captured flags sit here, not beside their fields, so that they fill
+	// padding and ParseRuntime keeps its size with RetryStopReason added.
+	StopDiagnosticActionCaptured     bool
+	StopDiagnosticLastReduceCaptured bool
 	// IncrementalAcceptedErrorRetryMergePerKey is the exact merge-per-key cap
 	// used by the bounded retry.
 	IncrementalAcceptedErrorRetryMergePerKey int
@@ -1516,7 +1593,6 @@ type ParseRuntime struct {
 	StopDiagnosticFrontierActions                 string
 	StopDiagnosticSameHeaderGroups                string
 	StopDiagnosticCondenseGating                  string
-	StopDiagnosticActionCaptured                  bool
 	StopDiagnosticActionPhase                     string
 	StopDiagnosticActionStackState                StateID
 	StopDiagnosticActionStackByte                 uint32
@@ -1546,7 +1622,6 @@ type ParseRuntime struct {
 	StopDiagnosticActionDispatchAcceptActions     int
 	StopDiagnosticActionDispatchRecoverActions    int
 	StopDiagnosticActionDispatchOtherActions      int
-	StopDiagnosticLastReduceCaptured              bool
 	StopDiagnosticLastReducePhase                 string
 	StopDiagnosticLastReduceStackState            StateID
 	StopDiagnosticLastReduceStackByte             uint32
@@ -1939,6 +2014,9 @@ type ArenaBreakdown struct {
 	FinalChildSidecarBytesAllocated     int64
 	MissingNodeDependencyBytesAllocated int64
 	CompactCheckpointLeafBytesAllocated int64
+	ColumnDependentSpanBytesAllocated   int64
+	ViewBytesAllocated                  int64
+	CheckpointIdentityBytesAllocated    int64
 	MissingNodeDependencyCount          uint64
 	PendingChildEntriesAllocated        uint64
 	PendingChildEntryCapacity           uint64
@@ -2166,19 +2244,42 @@ func (n *Node) Symbol() Symbol {
 
 // ParseState returns the parser state associated with this node. Returns 0
 // for a nil node.
+//
+// On a tree of the present engine it is the state on top of the stack after
+// the node was pushed. On a tree built by internal/ccore it is C's
+// ts_node_next_parse_state, computed when called: the language's next state
+// for the node's PreGotoState and its grammar symbol (a goto for a node with
+// children; for a token the shift target, or 0 when the last action of the
+// table entry is not a shift; the same state for an extra), and 0 for a node
+// without a state (C returns 65535 there).
 func (n *Node) ParseState() StateID {
 	if n == nil {
 		return 0
+	}
+	if a := n.ownerArena; a != nil && a.ccore != nil {
+		return ccoreNextParseState(a.ccore.tables, n) // a tree built by internal/ccore
 	}
 	return n.parseState
 }
 
 // PreGotoState returns the parser state that was on top of the stack before
-// this node was pushed (i.e., the state exposed after popping children during
-// reduce). For non-leaf nodes: lookupGoto(PreGotoState, Symbol) == ParseState.
-// Returns 0 for a nil node.
+// this node was originally pushed (i.e., the state exposed after popping
+// children during reduce). A reused node retains that historical state, which
+// can differ from the state in a fresh parse of the edited source. For
+// non-leaf nodes of the present engine: lookupGoto(PreGotoState, Symbol) ==
+// ParseState. Returns 0 for a nil node.
+//
+// On a tree built by internal/ccore it is C's ts_node_parse_state: the parse
+// state the core recorded for the node, kept in inline leaves too (a token's
+// state is the one it was lexed in, before any reduction that ran between
+// lexing and the shift), and 0 for a node without a state (C returns 65535 for
+// a fragile node). The rule above holds for neither the tokens nor the fragile
+// nodes of such a tree.
 func (n *Node) PreGotoState() StateID {
 	if n == nil {
+		return 0
+	}
+	if n.preGotoState == ccoreStateNone && n.ownerArena != nil && n.ownerArena.ccore != nil {
 		return 0
 	}
 	return n.preGotoState
@@ -2368,6 +2469,9 @@ func (n *Node) PrevSibling() *Node {
 
 // NamedChildCount returns the number of named children.
 func (n *Node) NamedChildCount() int {
+	if views := nodeViews(n); views != nil {
+		return views.namedChildCount(n)
+	}
 	count := 0
 	childCount := nodeChildCountNoMaterialize(n)
 	for i := 0; i < childCount; i++ {
@@ -2382,6 +2486,9 @@ func (n *Node) NamedChildCount() int {
 // NamedChild returns the i-th named child (skipping anonymous children),
 // or nil if i is out of range.
 func (n *Node) NamedChild(i int) *Node {
+	if views := nodeViews(n); views != nil {
+		return views.namedChild(n, i)
+	}
 	if i < 0 {
 		return nil
 	}
@@ -2404,11 +2511,31 @@ func (n *Node) NamedChild(i int) *Node {
 // or nil if no child has that field. The Language is needed to resolve field
 // names to IDs. Uses Language.FieldByName for O(1) lookup.
 func (n *Node) ChildByFieldName(name string, lang *Language) *Node {
+	if n == nil {
+		return nil
+	}
 	fid, ok := lang.FieldByName(name)
 	if !ok || fid == 0 {
 		return nil
 	}
 
+	if a := n.ownerArena; a != nil && a.ccore != nil { // a tree built by internal/ccore: C's lookup, where it differs from the stored ids
+		if v, ok := nodeViews(n).(nodeFieldBacking); ok {
+			return v.childByField(n, fid)
+		}
+		if path, found, ok := a.ccore.lookupChild(n, fid); ok {
+			if !found {
+				return nil
+			}
+			cur := n
+			for _, i := range path {
+				if cur = nodeChildAtForReason(cur, int(i), materializeForParentAPI); cur == nil {
+					return nil
+				}
+			}
+			return cur
+		}
+	}
 	childCount := nodeChildCountNoMaterialize(n)
 	for i := 0; i < childCount; i++ {
 		if nodeFieldIDAt(n, i) == fid {
@@ -2770,6 +2897,8 @@ func (n *Node) NamedDescendantForPointRange(startPoint, endPoint Point) *Node {
 }
 
 // NewLeafNode creates a terminal/leaf node.
+//
+// Deprecated: NewLeafNode builds a pointer tree by hand. Parse source with a Parser and read nodes from the resulting Tree instead. The function may be removed in a future release.
 func NewLeafNode(sym Symbol, named bool, startByte, endByte uint32, startPoint, endPoint Point) *Node {
 	n := &Node{
 		symbol:     sym,
@@ -3217,6 +3346,10 @@ func (t *Tree) ensureParentLinks() {
 	if t == nil || t.root == nil {
 		return
 	}
+	// Incremental publication can rewrite shared parent links even when callers
+	// omit Tree.Edit for a same-width change. Restore the mutation representation
+	// here too; ordinary Node.Parent reads continue using immutable view links.
+	materializeNodeViews(t.root)
 	t.root.ensureParentLinks()
 }
 
@@ -3286,6 +3419,7 @@ func (t *Tree) ensureResultCompatibility() {
 	}
 	finalizer.once.Do(func() {
 		defer func() { markPublishedRootError(t.root) }()
+		defer t.restoreOmittedRootError()
 		span := finalizer.tokenInvariantReadSpan
 		finalizer.tokenInvariantReadSpan = 0
 		t.tokenInvariantReadSpan = 0
@@ -3300,6 +3434,7 @@ func (t *Tree) ensureResultCompatibility() {
 		}
 		hadCompactLineage := t.compactMaterialized || compactTreeContainsMaterializedNode(t.root)
 		compatibilitySnapshot := snapshotCompactCompatibilityTree(t.root, hadCompactLineage)
+		defer compatibilitySnapshot.release()
 		if !parsePhaseTimingEnabled() {
 			parser := &Parser{language: t.language}
 			result := normalizeResultCompatibility(t.root, t.source, parser, nil)
@@ -3341,9 +3476,9 @@ func (t *Tree) disableIncrementalReuseAfterCompactCompatibility(snapshot *compac
 
 type compactCompatibilityNodeSnapshot struct {
 	node              *Node
-	children          []*Node
-	fieldIDs          []FieldID
-	fieldSources      []uint8
+	childCount        int
+	fieldCount        int
+	sourceCount       int
 	startPoint        Point
 	endPoint          Point
 	startByte         uint32
@@ -3357,30 +3492,74 @@ type compactCompatibilityNodeSnapshot struct {
 	semanticFlags     nodeFlags
 }
 
+const compactCompatibilitySnapshotPageSize = 512
+
+type compactCompatibilitySnapshotPage [compactCompatibilitySnapshotPageSize]compactCompatibilityNodeSnapshot
+
 type compactCompatibilityTreeSnapshot struct {
-	root  *Node
-	nodes []compactCompatibilityNodeSnapshot
+	root         *Node
+	nodePages    []*compactCompatibilitySnapshotPage
+	nodeCount    int
+	children     []*Node
+	fieldIDs     []FieldID
+	fieldSources []uint8
+	stack        []*Node
+}
+
+// At most one bounded, scrubbed workspace is retained across calls.
+var compactCompatibilitySnapshotSpare atomic.Pointer[compactCompatibilityTreeSnapshot]
+
+func (s *compactCompatibilityTreeSnapshot) release() {
+	if s == nil || len(s.nodePages) > 4 || cap(s.children) > 4096 ||
+		cap(s.fieldIDs) > 4096 || cap(s.fieldSources) > 4096 || cap(s.stack) > 2048 ||
+		compactCompatibilitySnapshotSpare.Load() != nil {
+		return
+	}
+	for _, page := range s.nodePages {
+		clear(page[:])
+	}
+	clear(s.children[:cap(s.children)])
+	clear(s.stack[:cap(s.stack)])
+	s.root = nil
+	s.nodeCount = 0
+	s.children = s.children[:0]
+	s.fieldIDs = s.fieldIDs[:0]
+	s.fieldSources = s.fieldSources[:0]
+	s.stack = s.stack[:0]
+	compactCompatibilitySnapshotSpare.CompareAndSwap(nil, s)
 }
 
 func snapshotCompactCompatibilityTree(root *Node, enabled bool) *compactCompatibilityTreeSnapshot {
 	if !enabled || root == nil {
 		return nil
 	}
-	snapshot := &compactCompatibilityTreeSnapshot{root: root}
-	stack := []*Node{root}
-	for len(stack) > 0 {
-		last := len(stack) - 1
-		node := stack[last]
-		stack = stack[:last]
+	snapshot := compactCompatibilitySnapshotSpare.Swap(nil)
+	if snapshot == nil {
+		snapshot = &compactCompatibilityTreeSnapshot{}
+	}
+	snapshot.root = root
+	snapshot.stack = append(snapshot.stack, root)
+	for len(snapshot.stack) > 0 {
+		last := len(snapshot.stack) - 1
+		node := snapshot.stack[last]
+		snapshot.stack = snapshot.stack[:last]
 		if node == nil {
 			continue
 		}
-		children := append([]*Node(nil), nodeChildrenForReason(node, materializeForEdit)...)
-		snapshot.nodes = append(snapshot.nodes, compactCompatibilityNodeSnapshot{
+		childStart, fieldStart, sourceStart := len(snapshot.children), len(snapshot.fieldIDs), len(snapshot.fieldSources)
+		snapshot.children = append(snapshot.children, nodeChildrenForReason(node, materializeForEdit)...)
+		snapshot.fieldIDs = append(snapshot.fieldIDs, node.fieldIDs()...)
+		snapshot.fieldSources = append(snapshot.fieldSources, node.fieldSources()...)
+		children := snapshot.children[childStart:]
+		pageIndex := snapshot.nodeCount / compactCompatibilitySnapshotPageSize
+		if pageIndex == len(snapshot.nodePages) {
+			snapshot.nodePages = append(snapshot.nodePages, new(compactCompatibilitySnapshotPage))
+		}
+		snapshot.nodePages[pageIndex][snapshot.nodeCount%compactCompatibilitySnapshotPageSize] = compactCompatibilityNodeSnapshot{
 			node:              node,
-			children:          children,
-			fieldIDs:          append([]FieldID(nil), node.fieldIDs()...),
-			fieldSources:      append([]uint8(nil), node.fieldSources()...),
+			childCount:        len(children),
+			fieldCount:        len(snapshot.fieldIDs) - fieldStart,
+			sourceCount:       len(snapshot.fieldSources) - sourceStart,
 			startPoint:        node.startPoint,
 			endPoint:          node.endPoint,
 			startByte:         node.startByte,
@@ -3392,9 +3571,10 @@ func snapshotCompactCompatibilityTree(root *Node, enabled bool) *compactCompatib
 			symbol:            node.symbol,
 			productionID:      node.productionID,
 			semanticFlags:     node.flags &^ (nodeFlagFieldIDCacheComputed | nodeFlagFieldIDCacheHasFieldIDs),
-		})
+		}
+		snapshot.nodeCount++
 		for i := len(children) - 1; i >= 0; i-- {
-			stack = append(stack, children[i])
+			snapshot.stack = append(snapshot.stack, children[i])
 		}
 	}
 	return snapshot
@@ -3404,7 +3584,15 @@ func (s *compactCompatibilityTreeSnapshot) matches(root *Node) bool {
 	if s == nil || s.root != root {
 		return false
 	}
-	for _, before := range s.nodes {
+	childOffset, fieldOffset, sourceOffset := 0, 0, 0
+	for i := 0; i < s.nodeCount; i++ {
+		before := &s.nodePages[i/compactCompatibilitySnapshotPageSize][i%compactCompatibilitySnapshotPageSize]
+		children := s.children[childOffset : childOffset+before.childCount]
+		fields := s.fieldIDs[fieldOffset : fieldOffset+before.fieldCount]
+		sources := s.fieldSources[sourceOffset : sourceOffset+before.sourceCount]
+		childOffset += before.childCount
+		fieldOffset += before.fieldCount
+		sourceOffset += before.sourceCount
 		node := before.node
 		if node == nil ||
 			node.startPoint != before.startPoint || node.endPoint != before.endPoint ||
@@ -3413,9 +3601,9 @@ func (s *compactCompatibilityTreeSnapshot) matches(root *Node) bool {
 			node.equivVersion != before.equivVersion || node.dynamicPrecedence != before.dynamicPrecedence ||
 			node.symbol != before.symbol || node.productionID != before.productionID ||
 			node.flags&^(nodeFlagFieldIDCacheComputed|nodeFlagFieldIDCacheHasFieldIDs) != before.semanticFlags ||
-			!sameNodePointers(node.children, before.children) ||
-			!sameFieldIDs(node.fieldIDs(), before.fieldIDs) ||
-			!sameBytes(node.fieldSources(), before.fieldSources) {
+			!sameNodePointers(node.children, children) ||
+			!sameFieldIDs(node.fieldIDs(), fields) ||
+			!sameBytes(node.fieldSources(), sources) {
 			return false
 		}
 	}
@@ -3509,7 +3697,14 @@ func newParentNode(arena *nodeArena, sym Symbol, named bool, children []*Node, f
 // is marked as having an error too. A nil entry in children is dropped,
 // along with the matching entry in fieldIDs at the same index, before the
 // parent node is built.
+//
+// Deprecated: NewParentNode builds a pointer tree by hand. Parse source with a Parser and read nodes from the resulting Tree instead. The function may be removed in a future release.
 func NewParentNode(sym Symbol, named bool, children []*Node, fieldIDs []FieldID, productionID uint16) *Node {
+	if ccoreViewTrees.Load() != 0 {
+		for _, child := range children {
+			ccoreMaterializeForReason(child, ccoreViewConvAdopt)
+		}
+	}
 	children, fieldIDs = dropNilChildren(children, fieldIDs)
 	return newParentNode(nil, sym, named, children, fieldIDs, productionID)
 }
@@ -3861,6 +4056,9 @@ type Tree struct {
 	// Captured only from the accepted lexical attempt, never inferred from the
 	// next edit's token source. The byte occupies existing header padding.
 	eofExtraTokenSourceProofID uint8
+	// An error extra beside the root was not folded into visible children.
+	// This byte occupies existing header padding.
+	omittedRootError bool
 	// Zero means unknown. A full DFA parse records the longest primitive read,
 	// including failed probes. Incremental reconstruction cannot infer this bound.
 	tokenInvariantReadSpan uint32
@@ -3921,6 +4119,17 @@ const maxRetainedTreeEditCap = 8
 // saturated tree. The garbage collector reclaims it when it is unreachable.
 const maxTreeExtraHandles = ^uint16(0)
 
+// restoreOmittedRootError preserves an error-bearing extra that was not
+// folded into the returned root, across compatibility tree rewrites.
+func (t *Tree) restoreOmittedRootError() {
+	if t != nil && t.omittedRootError && t.root != nil {
+		t.root.setHasError(true)
+		if t.resultErrorSummary != resultErrorSummaryHiddenMissing {
+			t.resultErrorSummary = resultErrorSummaryPresent
+		}
+	}
+}
+
 // Set the flag before publishing the tree. Tree readers can then share the root.
 func markPublishedRootError(root *Node) {
 	if root != nil && root.IsError() {
@@ -3929,6 +4138,8 @@ func markPublishedRootError(root *Node) {
 }
 
 // NewTree creates a new Tree.
+//
+// Deprecated: NewTree wraps a hand-built pointer tree. Parse source with a Parser to get a Tree instead. The function may be removed in a future release.
 func NewTree(root *Node, source []byte, lang *Language) *Tree {
 	markPublishedRootError(root)
 	return &Tree{
@@ -4079,6 +4290,7 @@ func (t *Tree) Release() {
 	t.recoveryNodeMemoCollisions = 0
 	t.tokenInvariantReadSpan = 0
 	t.eofExtraTokenSourceProofID = 0
+	t.omittedRootError = false
 }
 
 // retainUnchangedIncrementalResult adds a caller handle to an old tree that an
@@ -4116,7 +4328,36 @@ func (t *Tree) RootNodeWithOffset(offsetBytes uint32, offsetExtent Point) *Node 
 	if offsetBytes == 0 && offsetExtent == (Point{}) {
 		return t.root
 	}
-	return cloneTreeNodesWithOffset(t.root, offsetBytes, offsetExtent)
+	return t.rootNodeWithOffsetMode(offsetBytes, offsetExtent, true)
+}
+
+// rootNodeWithRecoveryOffset is RootNodeWithOffset with the point rule that the
+// internal recovery wrappers have always used (see cloneOffset.offsetPoint).
+func (t *Tree) rootNodeWithRecoveryOffset(offsetBytes uint32, offsetExtent Point) *Node {
+	if t == nil {
+		return nil
+	}
+	t.ensureResultCompatibility()
+	if t.root == nil {
+		return nil
+	}
+	if offsetBytes == 0 && offsetExtent == (Point{}) {
+		return t.root
+	}
+	return t.rootNodeWithOffsetMode(offsetBytes, offsetExtent, false)
+}
+
+func (t *Tree) rootNodeWithOffsetMode(offsetBytes uint32, offsetExtent Point, followPointAdd bool) *Node {
+	if views := nodeViews(t.root); views != nil {
+		copy := views.copyTree(t)
+		if copy == nil {
+			return nil
+		}
+		defer copy.Release()
+		ccoreMaterializeForReason(copy.root, ccoreViewConvOffsetRoot)
+		return cloneTreeNodesWithOffsetMode(copy.root, offsetBytes, offsetExtent, followPointAdd)
+	}
+	return cloneTreeNodesWithOffsetMode(t.root, offsetBytes, offsetExtent, followPointAdd)
 }
 
 // Source returns the original source text. Returns nil for a nil tree.
@@ -4352,6 +4593,9 @@ func (t *Tree) Copy() *Tree {
 	if t == nil {
 		return nil
 	}
+	if views := nodeViews(t.root); views != nil {
+		return views.copyTree(t)
+	}
 	t.ensureResultCompatibility()
 	// Fold before the clone. The clone copies a node's column-dependency
 	// bit but not the arena span list that the fold reads, so a copy taken
@@ -4359,11 +4603,12 @@ func (t *Tree) Copy() *Tree {
 	t.ensureDependsOnColumnPropagated()
 
 	out := &Tree{
-		source:         t.source,
-		sourceEncoding: t.sourceEncoding,
-		sourceUTF16:    t.sourceUTF16,
-		utf16Map:       t.utf16Map,
-		language:       t.language,
+		source:           t.source,
+		sourceEncoding:   t.sourceEncoding,
+		omittedRootError: t.omittedRootError,
+		sourceUTF16:      t.sourceUTF16,
+		utf16Map:         t.utf16Map,
+		language:         t.language,
 		// A fresh block, not a shared pointer: out must never alias t's
 		// pooled parseRuntime, since the two trees release independently.
 		parseRuntime:               acquireParseRuntime(),
@@ -4402,6 +4647,10 @@ func (t *Tree) Copy() *Tree {
 	}
 	arena := acquireNodeArena(class)
 	arena.inheritExternalScannerCheckpointIdentity(t.arena)
+	if st := t.ccoreStateOf(); st != nil {
+		forgetArenaCheckout(arena)
+		arena.ccore = st.forTreeCopy()
+	}
 	out.root = cloneTreeNodesIntoArena(t.root, arena)
 	out.arena = arena
 	arena.legacyIncrementalReuseCertified = t.hasCertifiedIncrementalReuse()
@@ -4478,9 +4727,17 @@ type cloneOffset struct {
 	byteDelta uint32
 	point     Point
 	baseRow   uint32
+	// followPointAdd selects C tree-sitter's point_add rule: the offset column
+	// is added only to points on row zero of the tree. The default rule is the
+	// one the internal recovery wrappers use (see offsetPoint).
+	followPointAdd bool
 }
 
 func cloneTreeNodesWithOffset(root *Node, offsetBytes uint32, offsetExtent Point) *Node {
+	return cloneTreeNodesWithOffsetMode(root, offsetBytes, offsetExtent, false)
+}
+
+func cloneTreeNodesWithOffsetMode(root *Node, offsetBytes uint32, offsetExtent Point, followPointAdd bool) *Node {
 	if root == nil {
 		return nil
 	}
@@ -4489,10 +4746,15 @@ func cloneTreeNodesWithOffset(root *Node, offsetBytes uint32, offsetExtent Point
 	}
 	arena := newNodeArena(arenaClassIncremental)
 	arena.finalChildRefs = true
+	if root.ownerArena != nil {
+		arena.ccore = root.ownerArena.ccore.forCopy() // a clone of a core tree keeps the meaning of ParseState and its field answers
+	}
 	offset := &cloneOffset{
 		byteDelta: offsetBytes,
 		point:     offsetExtent,
 		baseRow:   root.startPoint.Row,
+
+		followPointAdd: followPointAdd,
 	}
 
 	type clonePair struct {
@@ -4548,8 +4810,8 @@ func cloneNodeHeaderInto(dst, src *Node, arena *nodeArena, offset *cloneOffset) 
 	*dst = *src
 	dst.errorRankCache = 0
 	if offset != nil {
-		dst.startByte = addUint32Delta(src.startByte, int64(offset.byteDelta))
-		dst.endByte = addUint32Delta(src.endByte, int64(offset.byteDelta))
+		dst.startByte = offset.offsetByte(src.startByte)
+		dst.endByte = offset.offsetByte(src.endByte)
 		dst.startPoint = offset.offsetPoint(src.startPoint)
 		dst.endPoint = offset.offsetPoint(src.endPoint)
 	}
@@ -4565,6 +4827,9 @@ func cloneNodeHeaderInto(dst, src *Node, arena *nodeArena, offset *cloneOffset) 
 	// header, so re-record it explicitly against the destination arena.
 	if arena != nil && src.dependsOnColumn() {
 		arena.setNodeDependsOnColumnBit(dst, true)
+	}
+	if arena != nil && arena.ccore != nil && src.ownerArena != nil && src.ownerArena.ccore != nil {
+		arena.ccore.cloneExtra(dst, src.ownerArena.ccore, src)
 	}
 	copyCompactReuseDependency(dst, src)
 	if src.ownerArena != nil && src.ownerArena.legacyReuseReads != nil {
@@ -4588,11 +4853,30 @@ func cloneNodeHeaderInto(dst, src *Node, arena *nodeArena, offset *cloneOffset) 
 	}
 }
 
+// offsetByte shifts a byte position by the clone's byte offset. The public
+// mode wraps like C's unsigned addition; the recovery mode saturates.
+func (o *cloneOffset) offsetByte(b uint32) uint32 {
+	if o.followPointAdd {
+		return b + o.byteDelta
+	}
+	return addUint32Delta(b, int64(o.byteDelta))
+}
+
 func (o *cloneOffset) offsetPoint(p Point) Point {
 	if o == nil {
 		return p
 	}
 	originalRow := p.Row
+	if o.followPointAdd {
+		// point_add in C tree-sitter: only a point on row zero of the tree
+		// takes the offset column; a point on a later row keeps its column.
+		// The additions wrap like C's unsigned arithmetic.
+		p.Row += o.point.Row
+		if originalRow == 0 {
+			p.Column += o.point.Column
+		}
+		return p
+	}
 	p.Row = addUint32Delta(p.Row, int64(o.point.Row))
 	// When adding a multi-line prefix, only nodes on the original first row
 	// of this tree receive the column offset. Rows after that keep columns.
@@ -4831,8 +5115,8 @@ func applyCloneOffsetToNoTreeNode(n *noTreeNode, offset *cloneOffset) {
 	if n == nil || offset == nil {
 		return
 	}
-	n.startByte = addUint32Delta(n.startByte, int64(offset.byteDelta))
-	n.endByte = addUint32Delta(n.endByte, int64(offset.byteDelta))
+	n.startByte = offset.offsetByte(n.startByte)
+	n.endByte = offset.offsetByte(n.endByte)
 	if perfCountersEnabled {
 		perfRecordCloneOffsetShifted()
 	}
@@ -4892,6 +5176,24 @@ func (t *Tree) ParseStopReason() ParseStopReason {
 	}
 	t.ensureResultCompatibility()
 	return t.rawParseStopReason()
+}
+
+// RetryStopReason reports whether a timeout or the cancellation flag kept the
+// parser from finishing the error-recovery retry passes and fallback work of
+// the parse that built this tree. It returns ParseStopTimeout,
+// ParseStopCancelled, or ParseStopNone. ParseStopReason is not changed by this
+// case: it stays the stop reason of the pass that produced the tree (usually
+// ParseStopAccepted). See ParseRuntime. A tree from ParseForestExperimental
+// reads ParseStopNone: that entry point runs no retry passes.
+func (t *Tree) RetryStopReason() ParseStopReason {
+	if t == nil {
+		return ParseStopNone
+	}
+	t.ensureResultCompatibility()
+	if t.parseRuntime == nil || t.parseRuntime.RetryStopReason == "" {
+		return ParseStopNone
+	}
+	return t.parseRuntime.RetryStopReason
 }
 
 // NodeAtByte returns the smallest root descendant that contains byteOffset.
@@ -4959,7 +5261,7 @@ func (t *Tree) rawParseEligibleForFreshRetryLadder() bool {
 // ParseRuntime returns parser-loop diagnostics captured when this tree was built.
 func (t *Tree) ParseRuntime() ParseRuntime {
 	if t == nil {
-		return ParseRuntime{StopReason: ParseStopNone}
+		return ParseRuntime{StopReason: ParseStopNone, RetryStopReason: ParseStopNone}
 	}
 	t.ensureResultCompatibility()
 	out := *t.rawParseRuntime()
@@ -4973,6 +5275,9 @@ func (t *Tree) ParseRuntime() ParseRuntime {
 	}
 	if out.StopReason == "" {
 		out.StopReason = ParseStopNone
+	}
+	if out.RetryStopReason == "" {
+		out.RetryStopReason = ParseStopNone
 	}
 	return out
 }
@@ -5185,6 +5490,14 @@ func (n *Node) Edit(edit InputEdit) {
 		}
 		return
 	}
+	if views := nodeViews(n); views != nil {
+		if v, ok := views.(*ccoreViews); ok {
+			v.materializeFor(ccoreViewConvNodeEdit)
+			v.arena.ccore.releaseCore()
+		} else {
+			views.materialize()
+		}
+	}
 	if root := nodeEditRoot(n); root != nil {
 		editNode(root, edit)
 	}
@@ -5258,11 +5571,40 @@ func (t *Tree) Edit(edit InputEdit) {
 	if t == nil {
 		return
 	}
+	if views := nodeViews(t.root); views != nil {
+		if v, ok := views.(*ccoreViews); ok {
+			if v.onlyRoot() && t.ccoreEdit(edit) {
+				v.refreshRoot()
+				ccoreViewRootEdits.Add(1)
+				if perfCountersEnabled { // the root-only path records the same edit counters as the path below
+					perfRecordNodeEditCall()
+					if inputEditIsNoop(edit) {
+						perfRecordNodeEditNoopCall()
+					}
+				}
+				t.setIncrementalFreshVerified(false)
+				t.edits = append(t.edits, edit)
+				t.lastEditedLeaf = nil
+				t.editIncludedRanges(edit)
+				return
+			}
+			v.materializeFor(ccoreViewConvEditWithViews)
+		} else {
+			views.materialize()
+		}
+	}
 	t.setIncrementalFreshVerified(false)
 	t.ensureResultCompatibility()
 	t.ensureDependsOnColumnPropagated()
 	t.prepareLegacyReuseDependencies()
 	t.editCompactReuseDependencies(edit)
+	// Only a possible identifier edit needs the stronger small-source read
+	// invalidation. Admission checks this same necessary condition again with
+	// the new source and authenticates the actual token before selecting it.
+	smallIdentifierEdit := false
+	if len(t.edits) == 0 && t.arena != nil && t.arena.legacyReuseReads.DefaultProducerSchedule(len(t.source)) != 0 {
+		_, _, smallIdentifierEdit = incr.IdentifierEditOldToken(t.source, incr.TokenEdit{Start: edit.StartByte, OldEnd: edit.OldEndByte, NewEnd: edit.NewEndByte, Row: edit.StartPoint.Row})
+	}
 	if perfCountersEnabled {
 		perfRecordNodeEditCall()
 		if inputEditIsNoop(edit) {
@@ -5281,7 +5623,7 @@ func (t *Tree) Edit(edit InputEdit) {
 		rowDelta := int64(edit.NewEndPoint.Row) - int64(edit.OldEndPoint.Row)
 		hasTailShift := byteDelta != 0 || edit.NewEndPoint != edit.OldEndPoint
 		var shiftScratch []*Node
-		editNodeWithDelta(t.root, edit, byteDelta, rowDelta, hasTailShift, &shiftScratch, &t.lastEditedLeaf)
+		editNodeWithDeltaPolicy(t.root, edit, byteDelta, rowDelta, hasTailShift, &shiftScratch, &t.lastEditedLeaf, smallIdentifierEdit)
 	}
 }
 
@@ -5679,7 +6021,11 @@ func editNodeSingleByteReplacement(n *Node, edit InputEdit, leafHint **Node) {
 }
 
 func editNodeWithDelta(n *Node, edit InputEdit, byteDelta, rowDelta int64, hasTailShift bool, shiftScratch *[]*Node, leafHint **Node) {
-	if editLegacyLookaheadOnly(n, edit) {
+	editNodeWithDeltaPolicy(n, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint, false)
+}
+
+func editNodeWithDeltaPolicy(n *Node, edit InputEdit, byteDelta, rowDelta int64, hasTailShift bool, shiftScratch *[]*Node, leafHint **Node, smallIdentifierEdit bool) {
+	if editLegacyLookaheadOnlyPolicy(n, edit, smallIdentifierEdit) {
 		return
 	}
 	if editMissingNodeDependency(n, edit, byteDelta, rowDelta) {
@@ -5783,7 +6129,7 @@ func editNodeWithDelta(n *Node, edit InputEdit, byteDelta, rowDelta int64, hasTa
 				continue
 			}
 			descended = true
-			editNodeWithDelta(c, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint)
+			editNodeWithDeltaPolicy(c, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint, smallIdentifierEdit)
 		}
 	} else {
 		for i := 0; i < childCount; i++ {
@@ -5816,7 +6162,7 @@ func editNodeWithDelta(n *Node, edit InputEdit, byteDelta, rowDelta int64, hasTa
 				continue
 			}
 			descended = true
-			editStackEntryWithDelta(n.ownerArena, entry, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint)
+			editStackEntryWithDeltaPolicy(n.ownerArena, entry, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint, smallIdentifierEdit)
 		}
 	}
 	if leafHint != nil && !descended && childCount == 0 {
@@ -5825,8 +6171,12 @@ func editNodeWithDelta(n *Node, edit InputEdit, byteDelta, rowDelta int64, hasTa
 }
 
 func editStackEntryWithDelta(arena *nodeArena, entry stackEntry, edit InputEdit, byteDelta, rowDelta int64, hasTailShift bool, shiftScratch *[]*Node, leafHint **Node) {
+	editStackEntryWithDeltaPolicy(arena, entry, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint, false)
+}
+
+func editStackEntryWithDeltaPolicy(arena *nodeArena, entry stackEntry, edit InputEdit, byteDelta, rowDelta int64, hasTailShift bool, shiftScratch *[]*Node, leafHint **Node, smallIdentifierEdit bool) {
 	if node := stackEntryNode(entry); node != nil {
-		editNodeWithDelta(node, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint)
+		editNodeWithDeltaPolicy(node, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint, smallIdentifierEdit)
 		return
 	}
 	if !stackEntryHasNode(entry) || stackEntryEndsBeforeEditDependency(arena, entry, edit.StartByte) {
@@ -5891,7 +6241,7 @@ func editStackEntryWithDelta(arena *nodeArena, entry stackEntry, edit InputEdit,
 		if perfCountersEnabled {
 			perfRecordNodeEditCompactRef()
 		}
-		editStackEntryWithDelta(arena, child, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint)
+		editStackEntryWithDeltaPolicy(arena, child, edit, byteDelta, rowDelta, hasTailShift, shiftScratch, leafHint, smallIdentifierEdit)
 	}
 }
 
@@ -5989,7 +6339,11 @@ func shiftSubtreeAfterEdit(roots []*Node, edit InputEdit, byteDelta, rowDelta in
 	for len(stack) > 0 {
 		n := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		dependency, hasMissingDependency := missingNodeDependencyForNode(n)
+		var dependency missingNodeDependency
+		hasMissingDependency := false
+		if n.isMissing() {
+			dependency, hasMissingDependency = missingNodeDependencyForNode(n)
+		}
 
 		n.startByte = addUint32Delta(n.startByte, byteDelta)
 		n.endByte = addUint32Delta(n.endByte, byteDelta)
@@ -6199,4 +6553,123 @@ func addChangedRange(oldNode, newNode *Node, ranges *[]Range) {
 		StartPoint: startPoint,
 		EndPoint:   endPoint,
 	})
+}
+
+// Detached view metadata is bounded independently of arena and parser pools.
+// Released entries contain no node, arena, source, or producing-core pointers.
+var nodeViewBackingPool struct {
+	sync.Mutex
+	free []nodeViewBacking
+}
+
+const maxRetainedNodeViewBackingBytes = 4 << 20
+
+// Views share the negative-index dispatch used by final-child sidecars. The
+// arena's views field distinguishes them from ordinary sidecar zero, which also
+// uses -2. Ordinary parent links keep their existing fast path.
+const compactViewChildIndex = -2
+
+func takeNodeViewBacking() nodeViewBacking {
+	nodeViewBackingPool.Lock()
+	defer nodeViewBackingPool.Unlock()
+	n := len(nodeViewBackingPool.free)
+	if n == 0 {
+		return nil
+	}
+	v := nodeViewBackingPool.free[n-1]
+	nodeViewBackingPool.free[n-1] = nil
+	nodeViewBackingPool.free = nodeViewBackingPool.free[:n-1]
+	return v
+}
+
+func recycleNodeViewBacking(v nodeViewBacking) {
+	if v.retainedBytes() > maxRetainedNodeViewBackingBytes {
+		return
+	}
+	nodeViewBackingPool.Lock()
+	defer nodeViewBackingPool.Unlock()
+	if len(nodeViewBackingPool.free) < 4 {
+		nodeViewBackingPool.free = append(nodeViewBackingPool.free, v)
+	}
+}
+
+func drainNodeViewBackings() {
+	nodeViewBackingPool.Lock()
+	nodeViewBackingPool.free = nil
+	nodeViewBackingPool.Unlock()
+}
+
+// Views begin with a small header slab. They retain the ordinary full-tree
+// growth and eviction limits once callers actually visit the whole tree.
+// A separate pool avoids inheriting a large eager parse's unused reserve.
+var nodeViewArenaPool = nodeArenaPool{class: arenaClassFull, maxSize: 4}
+
+func acquireNodeViewArena() *nodeArena {
+	p := &nodeViewArenaPool
+	p.mu.Lock()
+	var arena *nodeArena
+	if n := len(p.free); n != 0 {
+		arena = p.free[n-1]
+		p.free = p.free[:n-1]
+	}
+	p.mu.Unlock()
+	allocated := arena == nil
+	if allocated {
+		arena = &nodeArena{class: arenaClassFull, viewArena: true, nodes: make([]Node, minArenaNodeCap)}
+		arena.recomputeAllocatedBytes()
+	}
+	recordArenaAcquire(arenaClassFull, allocated)
+	arena.refs.Store(1)
+	arena.viewNodeLimit = 0
+	arena.breakdownEnabled = arenaBreakdownEnabled.Load()
+	arena.clearBudget()
+	arena.audit = nil
+	return arena
+}
+
+// A mutating caller commits to visiting the whole tree. Reserve only the
+// missing headers, in bounded slabs, without moving pointers already returned.
+func reserveNodeViewMaterialization(a *nodeArena, count int) {
+	remaining := count - len(a.nodes)
+	for i := range a.nodeSlabs {
+		remaining -= len(a.nodeSlabs[i].data)
+	}
+	ceiling := maxOverflowSlabGrowthBytes / int(nodeBytesForCap(1))
+	for remaining > 0 {
+		capacity := min(remaining, ceiling)
+		a.nodeSlabs = append(a.nodeSlabs, nodeSlab{data: make([]Node, capacity)})
+		a.allocatedBytes += nodeBytesForCap(capacity)
+		remaining -= capacity
+	}
+}
+
+// nodeViewBacking is the adapter boundary between indexed syntax and the
+// public pointer API. Reading creates stable views; mutation first restores
+// the complete arena representation, including its reuse receipts.
+type nodeViewBacking interface {
+	childCount(*Node) int
+	namedChildCount(*Node) int
+	namedChild(*Node, int) *Node
+	child(*Node, int) *Node
+	children(*Node) []*Node
+	parent(*Node) (*Node, int, bool)
+	supertype(*Node) uint32
+	equalTree(*Node, *Node, *Language) bool
+	copyTree(*Tree) *Tree
+	retainedBytes() uint64
+	materialize()
+	release()
+}
+
+func nodeViews(n *Node) nodeViewBacking {
+	if n == nil || n.childIndex != compactViewChildIndex || n.ownerArena == nil {
+		return nil
+	}
+	return n.ownerArena.views
+}
+
+func materializeNodeViews(n *Node) {
+	if views := nodeViews(n); views != nil {
+		views.materialize()
+	}
 }

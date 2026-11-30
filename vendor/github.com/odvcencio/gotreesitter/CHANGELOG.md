@@ -7,6 +7,366 @@ for tags and release notes while still in `0.x`.
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-11-20
+
+### Highlights
+
+- 34 grammars now parse by default through `ccore`, the C-faithful parser
+  core. Each passed the graduation gate in its pull request: trees and subtree
+  reuse equal pinned C, and time and memory at or below the existing engine.
+- Other grammars keep the existing engine, and calling code does not change.
+  `parser.SetAdmissionCandidateRoute(false)` keeps one parser off the core.
+- Add `LangEntry.ParseContext` and `LangEntry.ParseStrict` for cancellation and
+  early-stop errors, and `Tree.RetryStopReason()`.
+
+### Upgrade notes
+
+- Trees for the 34 certified grammars can change where v0.57.0 differed from
+  the C runtime, for example on text with syntax errors; they now match C. This
+  affects callers that compare trees or node counts across versions. To keep
+  the v0.57.0 engine for one parser, call
+  `parser.SetAdmissionCandidateRoute(false)`; it takes effect on the next
+  parse, and a tree the core built is then reparsed fresh.
+  `ClearAdmissionCandidateRoute()` returns the parser to the default. The
+  process-wide `SetAdmissionCandidateRouteDefault` and
+  `GTS_ADMISSION_CANDIDATE` do not move certified grammars off the core.
+
+### Added
+
+- Add `LangEntry.ParseContext(ctx, src)` for cooperative context
+  cancellation and deadlines. Existing `entry.Parse(src)` calls remain supported
+  ([#1590](https://github.com/odvcencio/gotreesitter/pull/1590)).
+- Add `LangEntry.ParseStrict(ctx, src)` to report early stops while preserving
+  registered token-source selection. Non-nil trees remain caller-owned even
+  when an error is returned. Both methods use the registered token source when
+  there is one. Cancellation sets the parser's existing cancellation flag, so it
+  cannot interrupt a blocking loader, scanner or token source, and a parse that
+  finished before a late cancellation keeps its result
+  ([#1590](https://github.com/odvcencio/gotreesitter/pull/1590)).
+- Add `internal/ccore`, a C-faithful parser core: parser, stack, subtrees,
+  lexer, error recovery, external scanners, edits and reuse, using only the
+  standard library. It has no public API of its own; certified grammars reach
+  it through the ordinary `Parser` (see Changed). On the test corpus it equals
+  pinned C 0.27.1 on 1,197 of 1,198 decision traces, 1,283 of 1,283
+  visible-tree digests, 1,233 of 1,233 record sets and 509 of 509 incremental
+  session steps. On real files, 178 of 202 grammars are fully equal
+  ([#1592](https://github.com/odvcencio/gotreesitter/pull/1592),
+  [#1595](https://github.com/odvcencio/gotreesitter/pull/1595)).
+- Add root adapters that build `ccore` tables from a `*Language`, the packages
+  `internal/ccore/bind` and `internal/ccore/bind/bindtest`, table validation,
+  and a required CI job, `ccore-equality-cgo`. On every pull request that
+  changes code, the job compares the new core with pinned C for json, python, c
+  and typescript
+  ([#1595](https://github.com/odvcencio/gotreesitter/pull/1595)).
+- Add `Tree.RetryStopReason()` and the `ParseRuntime.RetryStopReason` field. They
+  report `ParseStopTimeout` or `ParseStopCancelled` when a timeout or the
+  cancellation flag kept the parser from finishing its error-recovery retry and
+  fallback work, and `ParseStopNone` otherwise. `ParseStopReason()` and the
+  returned tree are unchanged: the stop reason stays the one of the pass that
+  produced the tree, usually `ParseStopAccepted`
+  ([#1600](https://github.com/odvcencio/gotreesitter/issues/1600)).
+
+### Changed
+
+- Serve 34 grammars through `ccore` by default. A grammar is served there
+  only when its exact blob is in `testdata/ccore_certificates.json`, and only
+  for the parse modes its certificate covers. A parse still uses the existing
+  engine when it sets included ranges, a custom token source, parse work
+  limits (`SetParseWorkLimits`) or parse-observability hooks. The grammars, by
+  pull request:
+  - JSON [#1665](https://github.com/odvcencio/gotreesitter/pull/1665), Diff [#1667](https://github.com/odvcencio/gotreesitter/pull/1667), Make [#1668](https://github.com/odvcencio/gotreesitter/pull/1668), Python [#1670](https://github.com/odvcencio/gotreesitter/pull/1670), GraphQL [#1672](https://github.com/odvcencio/gotreesitter/pull/1672);
+  - BibTeX, Desktop Entry, Devicetree, SSH config and Textproto [#1673](https://github.com/odvcencio/gotreesitter/pull/1673);
+  - Dockerfile [#1686](https://github.com/odvcencio/gotreesitter/pull/1686), Kotlin [#1695](https://github.com/odvcencio/gotreesitter/pull/1695), Erlang [#1693](https://github.com/odvcencio/gotreesitter/pull/1693), Elixir [#1671](https://github.com/odvcencio/gotreesitter/pull/1671), Cap'n Proto [#1697](https://github.com/odvcencio/gotreesitter/pull/1697);
+  - Rust, Git Config, INI, Clojure, TOML, Zig, CSS and Solidity [#1676](https://github.com/odvcencio/gotreesitter/pull/1676);
+  - R, Ruby, Todo.txt and Git Commit [#1699](https://github.com/odvcencio/gotreesitter/pull/1699), Go Modules [#1704](https://github.com/odvcencio/gotreesitter/pull/1704), EBNF [#1706](https://github.com/odvcencio/gotreesitter/pull/1706);
+  - Objective-C [#1683](https://github.com/odvcencio/gotreesitter/pull/1683), Protobuf [#1688](https://github.com/odvcencio/gotreesitter/pull/1688), Groovy [#1691](https://github.com/odvcencio/gotreesitter/pull/1691), C [#1677](https://github.com/odvcencio/gotreesitter/pull/1677) and
+    TypeScript [#1675](https://github.com/odvcencio/gotreesitter/pull/1675).
+- Work counters for the certified grammars change: a fresh parse lexes the
+  tokens C lexes, and an edit that starts from a malformed tree reparses fresh
+  instead of reusing subtrees. Each grammar's pull request lists its
+  counter-ledger rows and the reason for each.
+- Run the editor-latency CI gate as one job per language, which cuts a pull
+  request's CI from about two hours to about 26 minutes, and skip it for pull
+  requests that change only `internal/ccore`, its harness tests or
+  documentation ([#1594](https://github.com/odvcencio/gotreesitter/pull/1594)).
+- Make the cgo harness repair file ownership after its Docker runs, so files
+  that a root container writes into a mounted folder no longer block later
+  non-root builds ([#1589](https://github.com/odvcencio/gotreesitter/pull/1589)).
+
+### Fixed
+
+- Compact projection: keep raw cumulative dynamic precedence through hidden
+  projection, unary reductions and retained aliases, so checked additions match
+  native `int32` boundary behavior ([#1588](https://github.com/odvcencio/gotreesitter/pull/1588)).
+- Grammar generation: fall back to LALR when precise item-set construction
+  exhausts its state budget. The old path kept the incomplete automaton, which
+  gave an `ERROR` root for valid input in the regression fixture. If the
+  fallback also exhausts its budget, generation returns an error instead of
+  tables ([#1585](https://github.com/odvcencio/gotreesitter/pull/1585)).
+- `ts2go`: stop reading the index in a designated C supertype initializer as an
+  entry, which shifted the subtype table. Unsupported entries now return an
+  error instead of partial metadata. This does not update the F# grammar
+  ([#1584](https://github.com/odvcencio/gotreesitter/pull/1584)).
+- Work-count diagnostics: make attempt counters and phase breakdowns
+  exclusive, avoiding false `Overflow` reports caused by counting nested work
+  twice. This applies only to `gts_workcount` builds
+  ([#1591](https://github.com/odvcencio/gotreesitter/pull/1591)).
+- Editor-latency gate: fix the preparation of the baseline module when shared
+  harness tests import packages that the baseline lacks. Packages that the
+  timing driver needs must still build
+  ([#1595](https://github.com/odvcencio/gotreesitter/pull/1595)).
+- Norg: the scanner ends verbatim-tag and paragraph-delimiter tokens where
+  the pinned C scanner does and counts every detached marker it reads, so a
+  5,382-byte document that used to stop with an error at byte 381 now parses
+  to the end and matches C's tree
+  ([#1674](https://github.com/odvcencio/gotreesitter/pull/1674)).
+- Generated lexers: keep named string keywords as their own tokens
+  ([#1642](https://github.com/odvcencio/gotreesitter/pull/1642)).
+- TypeScript: preserve member names and generic fields ([#1604](https://github.com/odvcencio/gotreesitter/pull/1604)).
+- JavaScript: keep the declarations that follow a stray quote ([#1701](https://github.com/odvcencio/gotreesitter/pull/1701)).
+- Incremental parsing with a custom token source: retry a failed reparse from
+  fresh input instead of returning the failed tree ([#1702](https://github.com/odvcencio/gotreesitter/pull/1702)).
+- Parser: give each GLR stack its own lex mode for the shared lookahead, and
+  revive a stack whose lex mode read a wider lookahead ([#1629](https://github.com/odvcencio/gotreesitter/pull/1629), [#1632](https://github.com/odvcencio/gotreesitter/pull/1632)); stop
+  no-action re-lex steps from undoing each other ([#1630](https://github.com/odvcencio/gotreesitter/pull/1630)).
+- Result trees: report error extras left beside the result root ([#1635](https://github.com/odvcencio/gotreesitter/pull/1635)).
+- Make: an escaped comma stays inside a word ([#1611](https://github.com/odvcencio/gotreesitter/pull/1611)).
+- `RootNodeWithOffset` and injected trees add points the way C's
+  `point_add` does ([#1614](https://github.com/odvcencio/gotreesitter/pull/1614)).
+- Legacy engine: bound forest searches by child end byte ([#1703](https://github.com/odvcencio/gotreesitter/pull/1703)), and synchronize
+  parser switches and arena profiling so the race detector stays quiet ([#1700](https://github.com/odvcencio/gotreesitter/pull/1700)).
+- `ts2go`: read character-range arrays strictly and fail closed ([#1605](https://github.com/odvcencio/gotreesitter/pull/1605)).
+- Bound the pooled scratch that a tiny parse can receive ([#1613](https://github.com/odvcencio/gotreesitter/pull/1613)).
+- External scanners: fourteen ports now do what their C scanners do on unusual
+  input: a no-break space or a line separator where whitespace is expected, a
+  NUL byte, or an invalid UTF-8 byte. Before, the
+  ports of tablegen, nushell, godot_resource, julia, ron, lua, fennel, tcl,
+  markdown_inline, gitcommit, powershell, luau, odin and fish could return
+  another token than the C runtime on such input, for example a PowerShell
+  statement terminator at U+00A0, or look at more or fewer characters
+  ([#1658](https://github.com/odvcencio/gotreesitter/pull/1658)).
+- External scanners: nine more ports now do what their C scanners do on
+  unusual input: an embedded NUL byte, a non-ASCII space, letter or digit where
+  C accepts ASCII only, or an invalid UTF-8 byte. Before, the ports of erlang,
+  dockerfile, dart, kotlin, nim, r, c_sharp, markdown and ruby could return
+  another token than the C runtime on such input, for example a Kotlin
+  automatic semicolon, miss a Dockerfile heredoc marker that follows
+  whitespace, or look at more or fewer characters
+  ([#1660](https://github.com/odvcencio/gotreesitter/pull/1660)).
+
+### Evidence
+
+- Validation and measurement scope are recorded in the linked pull requests,
+  including [#1592](https://github.com/odvcencio/gotreesitter/pull/1592) and
+  [#1595](https://github.com/odvcencio/gotreesitter/pull/1595) for the `ccore`
+  comparison with pinned C.
+- A grammar joins the certificate list only after the one-grammar graduation
+  gate ([#1663](https://github.com/odvcencio/gotreesitter/pull/1663), [#1666](https://github.com/odvcencio/gotreesitter/pull/1666); `docs/v1-design.md`). Each graduation pull request under
+  Changed reports its results: correctness and reuse against pinned C, timing
+  at 32 KiB, 137 KiB and 1 MiB, memory, race, and its counter-ledger changes.
+  The CI job `ccore-equality-cgo` covers json, python, c and typescript; the
+  other grammars rely on their own gate.
+- Some graduation pull requests also timed a fresh parse and release of one
+  file of about 2 KiB against pinned C in paired Go–C–C–Go cycles over 20
+  seeds (the method is in the linked runs): JSON 0.43×, Python 0.44× and Diff 0.30× of C's time
+  measured at `f3e39124` and `2b4f6885`
+  ([runs](https://github.com/odvcencio/gotreesitter/releases/download/evidence/ccore-vs-c-fresh-f3e39124-2b4f6885.tar.gz)),
+  and Kotlin 0.38× on its graduation branch
+  ([runs](https://github.com/odvcencio/gotreesitter/releases/download/evidence/kotlin-direct-go-c-7576cb43.tar.gz)).
+  These four are not a measurement of the release head or of the other
+  grammars.
+- TypeScript editing on the locked 19,950-byte W5 file, paired 20 seeds against
+  the base before #1675: one-byte, 100-byte and typing edits went from 149×,
+  188× and 255× of pinned C's time to 0.83×, 0.89× and 0.85× (about −99.5%)
+  ([W5 job](https://github.com/odvcencio/gotreesitter/actions/runs/44699592485/job/136165477724)).
+
+## [0.57.0] - 2026-11-07
+
+### Highlights
+
+- Add a pure-Go command for parsing, queries, highlights, symbols and corpus tests.
+- Correct highlight priorities and inheritance, with explicit upgrade notes for changed captures.
+- On pinned fixtures, legacy YAML parse time fell 5.39% over 20 paired runs;
+  a compact 1 MiB Go parse allocated 17.52% fewer bytes ([#1486](https://github.com/odvcencio/gotreesitter/pull/1486), [#1504](https://github.com/odvcencio/gotreesitter/pull/1504)).
+
+### Upgrade notes
+
+- `grammars.JSONTokenSource`, `NewJSONTokenSource` and `NewJSONTokenSourceOrEOF`
+  are removed, and the registry no longer routes `json` through a token source.
+  To upgrade, call `parser.Parse(src)` where you called
+  `ParseWithTokenSource(src, grammars.NewJSONTokenSourceOrEOF(src, lang))`, and
+  `parser.ParseIncremental(src, old)` for incremental parses. Drop
+  `WithTokenSourceFactory` from highlighters and taggers for JSON. Code that
+  calls `entry.TokenSourceFactory(...)` without a nil check must check for nil
+  and fall back to `Parse`. Trees differ from the old ones on 6 JSON files in the
+  test corpus, and in each of them only the DFA tree matched C.
+
+- `Highlight` and its incremental and UTF-16 variants no longer return a range
+  for a `spell`, `nospell`, `conceal`, `none`, underscore-prefixed or
+  locals-directive capture. Code that reads a `spell`, `none` or underscore
+  capture from `Highlight` no longer receives it.
+- Injected child layers keep their own pattern order on identical spans, as a
+  standalone file does. Before, a layer lost its pattern indexes and the order of
+  the matches decided. In a Markdown fence of starlark, `{` changes from
+  `punctuation.bracket` to `punctuation.special`.
+- On a span that an injected language and its host both capture, the injected
+  capture now wins. Before, the host's capture won unless it came from the first
+  pattern of the host's query.
+- Queries that set `(#set! priority N)` now resolve overlaps by priority. Before,
+  the directive had no effect and the narrower capture won. Sixteen shipped
+  queries set a priority. In the diff query, the `---`, `+++`, `-` and `+`
+  markers now take `diff.minus` or `diff.plus` instead of `punctuation.special`.
+  In hare, `:outer` in `break :outer;` is one `label` range where it was a
+  `punctuation.delimiter` range and a `variable` range, and in tablegen, `!add` is
+  one `function` range where it was a `punctuation.special` range and a
+  `function` range.
+
+- `ExternalVM` scanner APIs are removed. Implement a Go
+  `gotreesitter.ExternalScanner` instead ([#1536](https://github.com/odvcencio/gotreesitter/pull/1536)).
+- The `grammars` facade drops per-language scanner aliases and unused helpers,
+  including `DecodeAndCertifyLanguageBlob`. Import `grammars/runtime` for the
+  equivalents exported there ([#1536](https://github.com/odvcencio/gotreesitter/pull/1536)).
+- Replace `corpuscheck.RunLanguageLimited` with `RunLanguageWithOptions` and
+  `RunOptions{MaxCases: n}` ([#1536](https://github.com/odvcencio/gotreesitter/pull/1536)).
+- The `tsquery` command now requires `-lang`. Supply the registered grammar
+  name so the query is compiled and validated before code generation
+  ([#1537](https://github.com/odvcencio/gotreesitter/pull/1537)).
+- Use `gotreesitter test` in place of the standalone `corpuscheck` command.
+  Corpus mismatches return exit status 1; an empty selection or a requested
+  language that cannot run returns status 2 ([#1524](https://github.com/odvcencio/gotreesitter/pull/1524)).
+- Callers can no longer use a nil root to recognize an accepted parse with no
+  syntax nodes. Check the input itself for an empty byte slice and inspect
+  `HasError()` for parse errors ([#1543](https://github.com/odvcencio/gotreesitter/pull/1543)).
+- Curated and inherited highlight queries change some capture names. Check
+  themes that map built-in captures to colors ([#1539](https://github.com/odvcencio/gotreesitter/pull/1539)).
+
+### Added
+
+- Add `cmd/scannercert`, a report-only tool that replays external scanner calls
+  from saved state and reports any difference from the live result. It grants no
+  incremental-reuse approval and changes no scanner capability flag
+  ([#1518](https://github.com/odvcencio/gotreesitter/pull/1518)).
+
+- Add the pure-Go `gotreesitter` command for parsing, querying, highlighting,
+  tags, outlines, code patterns and corpus tests. It accepts files or standard
+  input and supports JSON output ([#1524](https://github.com/odvcencio/gotreesitter/pull/1524)).
+- Add `LangEntry.Parse`, `NewParser` and `NewHighlighter` helpers that use the
+  entry's registered token source when one is available ([#1537](https://github.com/odvcencio/gotreesitter/pull/1537)).
+
+### Changed
+
+- Make the highlighter return only captures that name a color. It no longer
+  returns private captures (a leading underscore), `@spell`, `@nospell`,
+  `@conceal`, or the directives of a locals query (`@local.scope`,
+  `@local.reference`, `@local.definition`, `@local.definition-value` and
+  `@local.definition.*`); predicates and directives still read them. `@none`
+  clears the colors of its own priority beneath it, including the color of an
+  enclosing capture of that priority, and is not returned. It does not clear a
+  capture of a lower priority, so the reset that the Markdown query puts on a
+  fence leaves the injected language's own colors, such as zig's strings at
+  priority 95. This follows the convention nvim-treesitter documents for
+  `@none`; tree-sitter-highlight and Neovim's own highlighter keep the enclosing
+  color under an inner `@none` node. `(#set! priority N)` sets the priority of a
+  pattern's captures, with a default of 100. Injected child queries follow the
+  same rules, and at equal priority an injected capture wins over the host's
+  capture on the same span. A VHDL comment keeps its `@comment` color, and a
+  private capture such as `@_key` no longer hides the color of its node
+  ([#454](https://github.com/odvcencio/gotreesitter/issues/454)).
+- Remove the BitBake, Corn, DTD, Templ, and Wolfram result-compatibility
+  arms. None of them rewrote a node on any registered witness, and the trees
+  on the production, compact, forest, and incremental routes are the same with
+  the arms removed. `ParseRuntime().NormalizationPasses` and the
+  `GTS_DISPATCHER_CENSUS` output no longer list a `dispatch.<language>` pass
+  for these five languages. The five languages are now eligible for
+  compact-tail elision. The Perl arm stays: it still regroups `push @a => ...`
+  arguments the way locked C does.
+
+- Reduce YAML parse time and allocation. The YAML scanner caches the current
+  rune within each request ([#1486](https://github.com/odvcencio/gotreesitter/pull/1486)), prepares its scanner bindings once
+  ([#1491](https://github.com/odvcencio/gotreesitter/pull/1491)) and keeps indentation type and width in one frame stack ([#1514](https://github.com/odvcencio/gotreesitter/pull/1514)).
+  The cached-rune change cut legacy YAML parse time by 5.39% (p=.004, 20 pairs);
+  the prepared bindings cut ordinary YAML parse time by 2.60% (p=.028).
+
+- Reduce memory on the compact parse route. Allocated bytes for a fresh 1 MiB
+  Go parse fall 17.52% (453,602,488 to 374,143,160 B/op, p<.001) because public
+  subtrees now live in 64K-record blocks ([#1504](https://github.com/odvcencio/gotreesitter/pull/1504)). Graph nodes shrink from 24
+  to 16 bytes ([#1500](https://github.com/odvcencio/gotreesitter/pull/1500)) and no longer copy the whole arena when it grows
+  ([#1502](https://github.com/odvcencio/gotreesitter/pull/1502)). Dependency and lexer-history allocations also shrink ([#1480](https://github.com/odvcencio/gotreesitter/pull/1480));
+  allocation for a 20 KB query compile falls from 140,563 to 10,512 B. Timing
+  differences were inconclusive. The compact route is not the default for every
+  language.
+
+- Parse JSON with the grammar's own DFA lexer, and delete its hand-written token
+  source (`grammars/runtime/json_lexer.go`). Both paths were compared with the
+  locked C parser on 303 JSON files: the DFA path matched C on 303 files, and the
+  token source on 297. No file matched C only through the token source.
+  `LangEntry.TokenSourceFactory` is now nil for JSON, so `ParseFile`,
+  `ParseFilePooled` and the other registry helpers use `Parser.Parse`. The Java
+  token source stays: it is the only implementation of the end-of-file comment
+  append proof, and without it typing at the end of a trailing comment in a
+  Java file runs a hidden fresh parse on every keystroke. C, C++ and authzed
+  also keep their token sources: C matched C on 4 corpus files where the DFA path
+  did not, and the C++ token source matches C on a malformed class body that the
+  DFA path parses without an error.
+
+- Compose highlight queries from first-line `; inherits:` directives and add
+  curated query coverage, including Apex, Vue, V, Typst and HLSL. Imported
+  queries carry source and license attribution ([#1539](https://github.com/odvcencio/gotreesitter/pull/1539)).
+- Scan YAML comment content in batches ([#1567](https://github.com/odvcencio/gotreesitter/pull/1567)).
+- Reduce DFA, publication and read-history overhead in certified Go incremental
+  parsing. Unsupported or unproven reuse retains fresh verification
+  ([#1570](https://github.com/odvcencio/gotreesitter/pull/1570)).
+- Publish compact parse results through owned node views and preserve recovery
+  and scanner-history checks ([#1569](https://github.com/odvcencio/gotreesitter/pull/1569)).
+
+- Page compact compatibility snapshots and cap the scrubbed workspace retained
+  between calls. On the qualified roughly 2 KiB TypeScript fixture, allocated
+  bytes fell from 167.425 to 3.139 KiB per parse; the separate 1 MiB probe's peak
+  RSS fell from 294,732 to 165,056 KiB ([#1577](https://github.com/odvcencio/gotreesitter/pull/1577)).
+
+### Fixed
+
+- Go: make compact recovery return `(source_file (ERROR))` for `,`, as the C
+  parser does. Reuse completed Scala snippet roots, which removes about 17 MB of
+  allocation for malformed 24-30 byte Scala inputs ([#1452](https://github.com/odvcencio/gotreesitter/pull/1452)).
+- TypeScript and TSX: parse an async generic arrow such as
+  `async <T>(v: T): Promise<T> => v` correctly instead of as a
+  `binary_expression` ([#1483](https://github.com/odvcencio/gotreesitter/pull/1483)).
+- TypeScript and TSX: parse generic tagged template calls such as
+  ``tag<string[]>`text` `` instead of reading them as comparisons or failing
+  ([#1515](https://github.com/odvcencio/gotreesitter/pull/1515)). This regenerates `typescript.bin` and `tsx.bin`.
+- Generated grammars: keep the span of a consumed hidden newline when a
+  newline-or-NUL terminator follows ([#1513](https://github.com/odvcencio/gotreesitter/pull/1513)). None of the 206 shipped grammars
+  takes the changed branch.
+- 32-bit builds: fix a panic when a parser state with the high bit set became a
+  negative `int` in a bounds check ([#1485](https://github.com/odvcencio/gotreesitter/pull/1485)).
+- Compact projection: publish hidden-supertype ancestry and synthetic-root
+  metadata exactly. The Go supertype query failed before this fix ([#1484](https://github.com/odvcencio/gotreesitter/pull/1484)).
+
+- Make: accept builtin names such as `$(file)` and `${dir}` as variable
+  references, including nested expressions, while preserving function calls
+  ([#1561](https://github.com/odvcencio/gotreesitter/pull/1561)).
+- Kotlin: preserve queued reduction alternatives for the certified shipped
+  grammar, including the generic-call regression cases ([#1568](https://github.com/odvcencio/gotreesitter/pull/1568)).
+- Accepted parses with no syntax nodes now return a zero-width `ERROR` root
+  instead of a nil root, matching locked C on the affected cases ([#1543](https://github.com/odvcencio/gotreesitter/pull/1543)).
+- Generated C exports for pre-ABI-15 grammars compile against the pinned runtime
+  headers while retaining the older lexer-mode table layout ([#1579](https://github.com/odvcencio/gotreesitter/pull/1579)).
+
+- PowerShell: update the pinned grammar and scanner so native arguments such
+  as comma lists, bare `--` and `-`, attached option values and trailing `&`
+  parse cleanly. The replay preserves the original contributor's work
+  ([#1576](https://github.com/odvcencio/gotreesitter/pull/1576), [#1574](https://github.com/odvcencio/gotreesitter/pull/1574)).
+
+- Keep trailing comments outside recovered `ERROR` nodes when an ancestor
+  recovery path contains a discontinuity ([#1580](https://github.com/odvcencio/gotreesitter/pull/1580)).
+
+### Evidence
+
+- Validation and measurement scope are recorded in the linked pull requests,
+  including the [qualified Go incremental run](https://github.com/odvcencio/gotreesitter/actions/runs/42080641055),
+  [#1569](https://github.com/odvcencio/gotreesitter/pull/1569) and [#1579](https://github.com/odvcencio/gotreesitter/pull/1579). The release receipt binds the final commit and its full manual CI run.
+
 ## [0.56.0] - 2026-10-13
 
 ### Added
@@ -122,7 +482,7 @@ for tags and release notes while still in `0.x`.
 On 2026-10-04, the owner authorized the v0.56.0-only tag-creation exception.
 The exception permits publication without a workflow-only tag-creation actor rule.
 All other gates remain mandatory under
-[the release process](docs/releasing.md#v0560-only-tag-creation-exception).
+[the release process](docs/releasing.md#tag-creation-rule-gap).
 This standard minor release still requires full CI and performance evidence for
 the exact candidate, a signed receipt, and protected release environment approval.
 
@@ -175,7 +535,7 @@ C corpus results remain 23/25 clean files and 20/25 deep matches.
 
 On 2026-09-26, the owner authorized the v0.55.1-only tag-creation exception.
 The exception permits publication without a workflow-only tag-creation actor rule.
-All other gates remain mandatory under [the release process](docs/releasing.md#v0551-only-tag-creation-exception).
+All other gates remain mandatory under [the release process](docs/releasing.md#tag-creation-rule-gap).
 This urgent patch addresses the Python regression and false C errors reported in [#454](https://github.com/odvcencio/gotreesitter/issues/454).
 Waiting prolongs Python keystroke delays and false errors in valid C documents.
 
@@ -289,7 +649,7 @@ Its primary allocation counts remained 8, 5, and 0.
 
 On 2026-09-24, the owner approved a one-time tag-creation exception for v0.55.0.
 The exception permits publication without a workflow-only tag-creation actor rule.
-All other gates remain mandatory under [the release process](docs/releasing.md#v0550-only-tag-creation-exception).
+All other gates remain mandatory under [the release process](docs/releasing.md#tag-creation-rule-gap).
 
 ### Known gaps
 
@@ -910,7 +1270,7 @@ The attempted flag correction changed AWK recovery selection and remains deferre
 
 The owner authorized a v0.52.0-only exception for an unsupported tag-creation
 actor rule. All other publication gates remain mandatory. See
-[the dated exception](docs/releasing.md#v0520-only-tag-creation-exception).
+[the dated exception](docs/releasing.md#tag-creation-rule-gap).
 
 ### Performance
 
@@ -2206,7 +2566,9 @@ focused on current releases:
 - [v0.24.1 – v0.44.0](docs/changelog/archive-2.md)
 - [v0.1.0 – v0.24.0](docs/changelog/archive-3.md)
 
-[Unreleased]: https://github.com/odvcencio/gotreesitter/compare/v0.56.0...HEAD
+[Unreleased]: https://github.com/odvcencio/gotreesitter/compare/v0.58.0...HEAD
+[0.58.0]: https://github.com/odvcencio/gotreesitter/compare/v0.57.0...v0.58.0
+[0.57.0]: https://github.com/odvcencio/gotreesitter/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/odvcencio/gotreesitter/compare/v0.55.1...v0.56.0
 [0.55.1]: https://github.com/odvcencio/gotreesitter/compare/v0.55.0...v0.55.1
 [0.54.0]: https://github.com/odvcencio/gotreesitter/compare/v0.53.0...v0.54.0

@@ -63,6 +63,9 @@ func (p *Parser) newIncrementalFreshVerifier() *Parser {
 	verifier.errorCostCompetition = p.errorCostCompetition
 	verifier.recoveryInitialOnly = p.recoveryInitialOnly
 	verifier.skipRecoveryReparse = p.skipRecoveryReparse
+	if observe := p.retryPassObserverFunc(); observe != nil {
+		verifier.ensureParserColdState().retryPassObserver = observe
+	}
 	return verifier
 }
 
@@ -73,8 +76,18 @@ func incrementalTreesStructurallyEqual(a, b *Tree, lang *Language) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
+	leftRoot, rightRoot := a.RootNode(), b.RootNode()
+	if leftRoot == rightRoot {
+		return true
+	}
+	if views := nodeViews(rightRoot); views != nil {
+		return views.equalTree(leftRoot, rightRoot, lang)
+	}
+	if views := nodeViews(leftRoot); views != nil {
+		return views.equalTree(rightRoot, leftRoot, lang)
+	}
 	type pair struct{ a, b *Node }
-	stack := []pair{{a.RootNode(), b.RootNode()}}
+	stack := []pair{{leftRoot, rightRoot}}
 	for len(stack) != 0 {
 		last := len(stack) - 1
 		current := stack[last]
@@ -110,11 +123,15 @@ func incrementalTreesStructurallyEqual(a, b *Tree, lang *Language) bool {
 // a fresh witness when all lexical decisions and source-sensitive merge policy
 // are unchanged. Comparing every public property also authenticates the edit's
 // coordinate projection and the rebuilt frontier; shared nodes need no walk.
-func (p *Parser) incrementalEOFExtraAppendMatchesOld(source []byte, oldTree, tree *Tree, ts TokenSource) bool {
-	// The old witness does not certify fresh allocation or elapsed work under
-	// explicit stop controls. Preserve the existing verifier for those callers.
+//
+// The old witness does not certify fresh allocation or elapsed work under
+// explicit stop controls, so a parser with a timeout or a cancellation flag
+// keeps the existing verifier. ignoreStopControls evaluates the proof as the
+// same parser would without those two controls; the retry stop signal uses it
+// to tell whether a skipped verification would have run.
+func (p *Parser) incrementalEOFExtraAppendMatchesOld(source []byte, oldTree, tree *Tree, ts TokenSource, ignoreStopControls bool) bool {
 	if oldTree == nil || tree == nil || oldTree.eofExtraTokenSourceProofID == 0 || len(oldTree.edits) != 1 || len(p.included) != 0 ||
-		p.MemoryBudgetBytes() != 0 || p.timeoutMicros != 0 || p.cancellationFlag != nil ||
+		p.MemoryBudgetBytes() != 0 || (!ignoreStopControls && (p.timeoutMicros != 0 || p.cancellationFlag != nil)) ||
 		oldTree.language != p.language || oldTree.sourceEncoding != InputEncodingUTF8 ||
 		!resultCompatibilityElisionEligible(p.language) ||
 		!oldTree.tokenInvariantReadSpanResultEligible() || !tree.tokenInvariantReadSpanResultEligible() ||
@@ -145,13 +162,19 @@ func (p *Parser) incrementalEOFExtraAppendMatchesOld(source []byte, oldTree, tre
 // verifyIncrementalFreshResult authenticates the final public shape after
 // recovery and compatibility normalization.
 func (p *Parser) verifyIncrementalFreshResult(source []byte, oldTree *Tree, ts TokenSource, tree *Tree, timing *incrementalParseTiming) (*Tree, error) {
-	if parseStopReasonIsTerminal(p.parseStopReasonNow()) {
+	if reason := p.parseStopReasonNow(); parseStopReasonIsTerminal(reason) {
+		// The verification is skipped: the shared stop is active. Without the
+		// stop, an EOF-append proof would also return the tree without a fresh
+		// parse, so the stop prevented nothing then.
+		if p.reuseCursor.smallFreshReuse || !p.incrementalEOFExtraAppendMatchesOld(source, oldTree, tree, ts, true) {
+			p.noteRetryCutSkipped(reason, tree)
+		}
 		if tree == nil {
 			return p.incrementalTokenSourceFreshFullParse(source, ts, timing), nil
 		}
 		return tree, nil
 	}
-	if p.incrementalEOFExtraAppendMatchesOld(source, oldTree, tree, ts) {
+	if !p.reuseCursor.smallFreshReuse && p.incrementalEOFExtraAppendMatchesOld(source, oldTree, tree, ts, false) {
 		return tree, nil
 	}
 	// An error recovery frontier or a forced top-level settle can
@@ -190,6 +213,9 @@ func (p *Parser) verifyIncrementalFreshResult(source []byte, oldTree *Tree, ts T
 	if parseStopReasonIsActive(fresh.rawParseStopReason()) {
 		p.markActiveParseStopped(fresh.rawParseStopReason())
 	}
+	// The fresh parse ran its own retry passes. Keep their signal even when
+	// the fresh tree is released below.
+	p.noteRetryCutFromTree(fresh)
 	fresh.setIncrementalFreshVerified(true)
 	freshNanos := time.Since(started).Nanoseconds()
 	if tree != nil {
@@ -197,6 +223,10 @@ func (p *Parser) verifyIncrementalFreshResult(source []byte, oldTree *Tree, ts T
 		// result, while this incremental attempt has not reached its API
 		// normalization yet.
 		p.normalizeReturnedIncrementalTree(tree, oldTree, source)
+	}
+	if p.reuseCursor.smallFreshShadowArtifact {
+		would := p.reuseCursor.shadowWouldCertify && p.reuseCursor.certifiesIncrementalResult(tree, p, source, 0)
+		incr.ObserveReuse(p, source, oldTree, tree, fresh, would, p.reuseCursor.smallFreshReuse, false)
 	}
 	// A stopped attempt can have the same visible shape as an accepted parse,
 	// but its stop reason still controls the later retry policy. Authenticate
@@ -216,6 +246,11 @@ func (p *Parser) verifyIncrementalFreshResult(source []byte, oldTree *Tree, ts T
 	} else {
 		tree.setIncrementalFreshVerified(true)
 		tree.eofExtraTokenSourceProofID = fresh.eofExtraTokenSourceProofID
+		if p.reuseCursor.smallFreshReuse && p.reuseCursor.shadowWouldCertify && tree.arena != nil && fresh.arena != nil {
+			if key := fresh.arena.legacyReuseReads.DefaultProducerSchedule(len(source)); key != 0 {
+				tree.arena.legacyReuseReads.CertifyDefaultProducer(key)
+			}
+		}
 		fresh.Release()
 		if timing != nil {
 			timing.totalNanos += freshNanos
