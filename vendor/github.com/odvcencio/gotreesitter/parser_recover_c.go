@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unsafe"
 
+	"github.com/odvcencio/gotreesitter/internal/incr"
 	sharedrecover "github.com/odvcencio/gotreesitter/internal/recover"
 	"github.com/odvcencio/gotreesitter/internal/recoveryturn"
 )
@@ -924,6 +925,21 @@ func parseActionsCRecoveryFailure(lang *Language) string {
 	return ""
 }
 
+// recoveryMissingVersionTurnsCertified adapts parser modes to the grammar's
+// existing artifact certification. Included-range exclusions are containment
+// policy; they neither certify the legacy range result nor close E-D2.
+func (p *Parser) recoveryMissingVersionTurnsCertified() bool {
+	if p == nil || p.language == nil {
+		return false
+	}
+	certified := p.language.RecoveryMissingVersionTurnsCertified
+	if !certified || len(p.included) == 0 {
+		return certified
+	}
+	identity, known := p.language.GrammarBlobSHA256()
+	return recoveryturn.MissingVersionTurnsForIncludedRanges(certified, identity, known, p.language.ExternalScanner)
+}
+
 func (p *Parser) errorCostCompetitionEnabled() bool {
 	return p != nil && p.errorCostCompetition && !p.noTreeBenchmarkOnly && !p.noTreeCheckpointBenchmarkOnly
 }
@@ -1283,13 +1299,18 @@ type cStackSummaryEntry struct {
 //
 // stateStamp is a per-depth set: beginDepth advances epoch, making every old
 // stamp stale in O(1). The wrap path clears the stamps before reusing epoch 1.
-// All fields are pointer-free slices, so retaining this scratch cannot retain
-// parse trees or GSS nodes between parser-scratch pool uses.
+// Every field except errTails is pointer-free. errTails holds node pointers and
+// resetForRelease clears it, so retaining this scratch cannot retain parse trees
+// or GSS nodes between parser-scratch pool uses.
 type cRecoverElectionScratch struct {
 	members    []int
 	cursors    []int
 	stateStamp []uint32
 	epoch      uint32
+	// errTails holds the ERROR child lists that cMergeErrorChildren extends in
+	// place. errTailNext picks the slot a new chain replaces.
+	errTails    [cErrChildTailSlots]cErrChildTail
+	errTailNext int
 }
 
 func (s *cRecoverElectionScratch) prepare(stackCount, stateCount int) {
@@ -1339,6 +1360,8 @@ func (s *cRecoverElectionScratch) beginDepth(depth int) cRecoverElectionDepthIte
 }
 
 func (s *cRecoverElectionScratch) resetForRelease() {
+	s.errTails = [cErrChildTailSlots]cErrChildTail{}
+	s.errTailNext = 0
 	const (
 		maxRetainedMembers = maxStacksPerMergeKeyCeiling
 		maxRetainedStates  = 64 * 1024
@@ -1638,11 +1661,8 @@ func (p *Parser) cNodeVisibleSubtreeCount(n *Node) int {
 // Childless ERROR children are C's unlexable-run ERROR *tokens*
 // (ts_subtree_new_error leaves): their subtree error_cost is 0 in C — the
 // bytes are charged once via the enclosing error_repeat/ERROR node's size —
-// so their own-node cost must not be added into a parent. They DO count as
-// one skipped tree: C wraps each in an error_repeat whose visible_child_count
-// (which has no childless-error exclusion) feeds the enclosing node's
-// ERROR_COST_PER_SKIPPED_TREE bonus (subtree.c summarize_children). The
-// flattened engine representation charges the +100 directly. A childless
+// so their own-node cost must not be added into a parent. Pinned C also
+// excludes them from the skipped-tree charge in summarize_children. A childless
 // ERROR node reached as a stack entry (an open region whose only content is
 // invisible) keeps its own 500+bytes charge, matching the C error_repeat
 // wrapper around an invisible token.
@@ -1663,7 +1683,7 @@ func cNodeErrorCostLang(lang *Language, n *Node) uint32 {
 	}
 	if n.symbol == errorSymbol {
 		for _, c := range n.children {
-			if c == nil || c.isExtra() {
+			if c == nil || c.isExtra() || (c.symbol == errorSymbol && len(c.children) == 0) {
 				continue
 			}
 			if cSymbolVisibleLang(lang, c.symbol) {
@@ -1716,7 +1736,7 @@ func cNodeErrorCostLangWithScratch(scratch *glrMergeScratch, lang *Language, n *
 	}
 	if n.symbol == errorSymbol {
 		for _, c := range n.children {
-			if c == nil || c.isExtra() {
+			if c == nil || c.isExtra() || (c.symbol == errorSymbol && len(c.children) == 0) {
 				continue
 			}
 			if cSymbolVisibleLang(lang, c.symbol) {
@@ -2201,7 +2221,7 @@ func (p *Parser) cErrRegionPostAbsorb(pre cErrRegionAbsorbPre, added ...*Node) {
 			// cNodeErrorCostLang); everything else contributes its own cost.
 			cost += childCost
 		}
-		if !c.isExtra() {
+		if !c.isExtra() && !(c.symbol == errorSymbol && len(c.children) == 0) {
 			if cSymbolVisibleLang(lang, c.symbol) {
 				cost += cErrCostPerSkippedTree
 			} else if len(c.children) > 0 {
@@ -2330,7 +2350,7 @@ func (p *Parser) cNodeErrorCost(n *Node) uint32 {
 	if n.symbol == errorSymbol {
 		lang := p.language
 		for _, c := range n.children {
-			if c == nil || c.isExtra() {
+			if c == nil || c.isExtra() || (c.symbol == errorSymbol && len(c.children) == 0) {
 				continue
 			}
 			if cSymbolVisibleLang(lang, c.symbol) {
@@ -2431,7 +2451,7 @@ func (p *Parser) cNodeErrorCostAndVisibleSubtreeCount(n *Node) (uint32, int) {
 		if n.symbol == errorSymbol {
 			lang := p.language
 			for _, child := range n.children {
-				if child == nil || child.isExtra() {
+				if child == nil || child.isExtra() || (child.symbol == errorSymbol && len(child.children) == 0) {
 					continue
 				}
 				if cSymbolVisibleLang(lang, child.symbol) {
@@ -3031,7 +3051,7 @@ func (p *Parser) cBetterVersionExists(stacks []glrStack, self int, isInError boo
 		// that recovery election before its next physical dispatch.
 		if recoveryElection && group != nil && group.eagerMissingShiftEnd > 0 && pos == group.eagerMissingShiftEnd &&
 			stacks[i].cRecoverMissingGroup == group && stacks[i].byteOffset == pos &&
-			stacks[i].cRecoveryDispatchPending.DefersRecoveryCompetition(p.language != nil && p.language.RecoveryMissingVersionTurnsCertified, p.compactPackedGSSVersionOrderEnabled()) {
+			stacks[i].cRecoveryDispatchPending.DefersRecoveryCompetition(p.recoveryMissingVersionTurnsCertified(), p.compactPackedGSSVersionOrderEnabled()) {
 			continue
 		}
 		// Outside that deferred first shift, missing-token versions remain
@@ -3968,7 +3988,7 @@ func (p *Parser) cHandleError(stacks *[]glrStack, si int, source []byte, tok Tok
 		return cRecHalted, false, reason
 	}
 	group := &cRecGroup{}
-	if p.language != nil && (p.language.RecoveryMissingVersionTurnsCertified || p.closedRecoveryHistoriesCertified()) && tok.EndByte > tok.StartByte {
+	if p.language != nil && (p.recoveryMissingVersionTurnsCertified() || p.closedRecoveryHistoriesCertified()) && tok.EndByte > tok.StartByte {
 		group.eagerMissingShiftEnd = tok.EndByte
 	}
 
@@ -4193,7 +4213,7 @@ func (p *Parser) cHandleError(stacks *[]glrStack, si int, source []byte, tok Tok
 		missingVersions[vi].cRecoverMissingGroup = group
 		missingVersions[vi].cPreviousByteOffset = missingVersions[vi].byteOffset
 		missingVersions[vi].cPreviousByteOffsetValid = true
-		if recoveryturn.Missing.DefersRecoveryCompetition(p.language.RecoveryMissingVersionTurnsCertified, p.compactPackedGSSVersionOrderEnabled()) && group.eagerMissingShiftEnd > 0 {
+		if recoveryturn.Missing.DefersRecoveryCompetition(p.recoveryMissingVersionTurnsCertified(), p.compactPackedGSSVersionOrderEnabled()) && group.eagerMissingShiftEnd > 0 {
 			missingVersions[vi].cRecoveryDispatchPending = recoveryturn.Missing
 		}
 		*stacks = append(*stacks, missingVersions[vi])
@@ -5056,8 +5076,15 @@ func (p *Parser) cRecoverToState(v *glrStack, depth int, goal StateID, arena *no
 	if top := stackEntryNode(fork.top()); top != nil && top.symbol == errorSymbol && !top.isMissing() && fork.depth() > 1 {
 		prev := top
 		if fork.truncate(fork.depth() - 1) {
-			children = append(append(make([]*Node, 0, len(prev.children)+len(children)), prev.children...), children...)
-			fields = append(appendZeroFields(nil, len(prev.children)), fields...)
+			nPrev := len(prev.children)
+			children = cMergeErrorChildren(gssScratch, prev, children)
+			// Prev's children add zero fields, and setRecoveryFieldMetadata drops
+			// an all-zero list, so build one only when a spliced child has a field.
+			if cFieldsHaveNonZero(fields) {
+				fields = append(appendZeroFields(make([]FieldID, 0, nPrev+len(fields)), nPrev), fields...)
+			} else {
+				fields = nil
+			}
 			if rawFirst == nil {
 				rawLast = prev
 			}
@@ -6183,59 +6210,220 @@ func (p *Parser) relexTokenForStackLexState(
 	if languageKeywordReservedInState(lang, state, tok.Symbol) {
 		return tok, state, false
 	}
-	ls := lang.LexModes[state].LexStateIndex()
-	if ls != noLookaheadLexState && int(ls) < len(lang.LexStates) {
-		// GLR prunes branches at no-action points constantly during ordinary
-		// parses, so this probe runs often even on grammars that never need a
-		// re-lex. Reuse one parser-owned Lexer rather than constructing a fresh one
-		// per call so the probe stays allocation-free on that hot path. Measured
-		// against origin/main with the grammar pre-warmed, java, cpp, go and
-		// javascript allocate byte-identically with the probe in place.
-		probe := &p.relexProbeLexer
-		*probe = Lexer{
-			states:          lang.LexStates,
-			asciiTable:      lang.LexAsciiTable(),
-			source:          source,
-			pos:             int(tok.StartByte),
-			row:             tok.StartPoint.Row,
-			col:             tok.StartPoint.Column,
-			immediateTokens: lang.ImmediateTokens,
-			zeroWidthTokens: lang.ZeroWidthTokens,
-		}
-
-		if len(p.included) != 0 && lang.ExternalScanner == nil && len(lang.ExternalSymbols) == 0 {
-			probe.setIncludedRanges(p.included)
-		}
-		probeStart := probe.pos
-		relexed, ok := probe.scan(uint32(ls), probe.pos, probe.row, probe.col)
-		frontier := relexed.lexerLookaheadEndByte
-		if ok && int(relexed.Symbol) < len(lang.ImmediateTokens) && lang.ImmediateTokens[relexed.Symbol] && dts != nil && dts.language == lang && tok.lexerSkippedPrefix() && tok.lexerSkippedPrefixStart < tok.StartByte {
-			if len(p.included) != 0 {
-				return tok, state, false
-			}
-			row, col, valid := sharedrecover.RelexPrefixPoint(source, tok.lexerSkippedPrefixStart, tok.StartByte, tok.StartPoint.Row, tok.StartPoint.Column)
-			if !valid {
-				return tok, state, false
-			}
-			probe.pos, probe.row, probe.col = int(tok.lexerSkippedPrefixStart), row, col
-			probeStart = probe.pos
-			relexed, ok = probe.scan(uint32(ls), probe.pos, probe.row, probe.col)
-			relexed.lexerLookaheadEndByte = maxUint32(frontier, relexed.lexerLookaheadEndByte)
-		}
-		recordTokenInvariantReadSpan(lexicalReadSpan, probeStart, tokenInvariantExaminedEnd(source, relexed.lexerLookaheadEndByte))
-		if dts != nil && dts.lexer.reuseReads != nil {
-			dts.lexer.reuseReads.Record(probeStart, tokenInvariantExaminedEnd(source, relexed.lexerLookaheadEndByte))
-		}
-		// Exact-span requirement: this is what keeps the shared-token loop in
-		// lockstep. A shorter or longer re-lex would leave this stack at a
-		// different byte offset than its siblings.
-		if ok && relexed.Symbol != 0 && relexed.Symbol != tok.Symbol &&
-			relexed.StartByte == tok.StartByte && relexed.EndByte == tok.EndByte &&
-			(p.stateHasActionForSymbol(state, relexed.Symbol) || (p.language.RecoveryStackVersionOrderEnabled && dts == nil && relexed.Symbol == lang.KeywordCaptureToken && !p.isNamedSymbol(tok.Symbol) && int(tok.Symbol) < len(lang.SymbolNames) && lang.SymbolNames[tok.Symbol] == string(source[tok.StartByte:tok.EndByte]))) {
-			return relexed, state, true
-		}
+	relexed, ok, abort := p.scanTokenInStackLexState(source, state, tok, tok.StartByte, lexicalReadSpan, dts)
+	if abort {
+		return tok, state, false
+	}
+	// Exact-span requirement: this is what keeps the shared-token loop in
+	// lockstep. A shorter or longer re-lex would leave this stack at a
+	// different byte offset than its siblings.
+	if ok && relexed.Symbol != 0 && relexed.Symbol != tok.Symbol &&
+		relexed.StartByte == tok.StartByte && relexed.EndByte == tok.EndByte &&
+		(p.stateHasActionForSymbol(state, relexed.Symbol) || (p.language.RecoveryStackVersionOrderEnabled && dts == nil && relexed.Symbol == lang.KeywordCaptureToken && !p.isNamedSymbol(tok.Symbol) && int(tok.Symbol) < len(lang.SymbolNames) && lang.SymbolNames[tok.Symbol] == string(source[tok.StartByte:tok.EndByte]))) {
+		return relexed, state, true
 	}
 	return p.relexZeroWidthExternalTokenForStackLexState(source, dts, s, state, tok, nodeCount, arena, scratch, trackChildErrors, rescueBudget)
+}
+
+// scanTokenInStackLexState lexes again with state's own lex mode, using the
+// internal DFA only, starting at from: tok.StartByte, or an earlier position
+// whose bytes up to tok.StartByte the mode must skip itself. ok reports a
+// scanned token; abort reports a shape the probe cannot judge, which callers
+// treat as "no other reading".
+func (p *Parser) scanTokenInStackLexState(source []byte, state StateID, tok Token, from uint32, lexicalReadSpan *uint32, dts *dfaTokenSource) (relexed Token, ok, abort bool) {
+	lang := p.language
+	mode := lang.LexModes[state]
+	ls := mode.LexStateIndex()
+	if ls == noLookaheadLexState || int(ls) >= len(lang.LexStates) {
+		return tok, false, false
+	}
+	if from > tok.StartByte {
+		return tok, false, true
+	}
+	row, col := tok.StartPoint.Row, tok.StartPoint.Column
+	gap := from < tok.StartByte
+	if gap {
+		// The probe models one start state; a mode with its own after-whitespace
+		// start state, or a gap across included ranges, is left alone.
+		if mode.AfterWhitespaceLexStateIndex() != 0 || len(p.included) != 0 {
+			return tok, false, true
+		}
+		var valid bool
+		if row, col, valid = sharedrecover.RelexPrefixPoint(source, from, tok.StartByte, row, col); !valid {
+			return tok, false, true
+		}
+	}
+	// GLR prunes branches at no-action points constantly during ordinary
+	// parses, so this probe runs often even on grammars that never need a
+	// re-lex. Reuse one parser-owned Lexer rather than constructing a fresh one
+	// per call so the probe stays allocation-free on that hot path. Measured
+	// against origin/main with the grammar pre-warmed, java, cpp, go and
+	// javascript allocate byte-identically with the probe in place.
+	probe := &p.relexProbeLexer
+	*probe = Lexer{
+		states:          lang.LexStates,
+		asciiTable:      lang.LexAsciiTable(),
+		source:          source,
+		pos:             int(from),
+		row:             row,
+		col:             col,
+		immediateTokens: lang.ImmediateTokens,
+		zeroWidthTokens: lang.ZeroWidthTokens,
+	}
+
+	if len(p.included) != 0 && lang.ExternalScanner == nil && len(lang.ExternalSymbols) == 0 {
+		probe.setIncludedRanges(p.included)
+	}
+	probeStart := probe.pos
+	relexed, ok = probe.scan(uint32(ls), probe.pos, probe.row, probe.col)
+	frontier := relexed.lexerLookaheadEndByte
+	// A whole-token skip ends one DFA run; the lexer restarts in the same lex
+	// state after it, as Lexer.next does. The restart hides the skipped bytes
+	// from the next run, so an immediate token after it is not a reading.
+	restarted := false
+	for gap && ok && relexed.Symbol == 0 && probe.pos > int(relexed.StartByte) && probe.pos <= int(tok.StartByte) {
+		restarted = true
+		relexed, ok = probe.scan(uint32(ls), probe.pos, probe.row, probe.col)
+		frontier = maxUint32(frontier, relexed.lexerLookaheadEndByte)
+		relexed.lexerLookaheadEndByte = frontier
+	}
+	if restarted && ok && int(relexed.Symbol) < len(lang.ImmediateTokens) && lang.ImmediateTokens[relexed.Symbol] {
+		ok = false
+	}
+	if !gap && ok && int(relexed.Symbol) < len(lang.ImmediateTokens) && lang.ImmediateTokens[relexed.Symbol] && dts != nil && dts.language == lang && tok.lexerSkippedPrefix() && tok.lexerSkippedPrefixStart < tok.StartByte {
+		if len(p.included) != 0 {
+			return tok, false, true
+		}
+		row, col, valid := sharedrecover.RelexPrefixPoint(source, tok.lexerSkippedPrefixStart, tok.StartByte, tok.StartPoint.Row, tok.StartPoint.Column)
+		if !valid {
+			return tok, false, true
+		}
+		probe.pos, probe.row, probe.col = int(tok.lexerSkippedPrefixStart), row, col
+		probeStart = probe.pos
+		relexed, ok = probe.scan(uint32(ls), probe.pos, probe.row, probe.col)
+		relexed.lexerLookaheadEndByte = maxUint32(frontier, relexed.lexerLookaheadEndByte)
+	}
+	recordTokenInvariantReadSpan(lexicalReadSpan, probeStart, tokenInvariantExaminedEnd(source, relexed.lexerLookaheadEndByte))
+	if dts != nil && dts.lexer.reuseReads != nil {
+		dts.lexer.reuseReads.Record(probeStart, tokenInvariantExaminedEnd(source, relexed.lexerLookaheadEndByte))
+	}
+	return relexed, ok, false
+}
+
+// ownLexModeToken is the token a GLR stack would see if it lexed the shared
+// lookahead's bytes with its own head state's lex mode, as each C version does
+// before it reduces (ts_parser__advance). The shared election can hand a stack
+// a different symbol for the same bytes that the stack also accepts, and so
+// steer it down the wrong branch: in C++ `A<B<T> >`, the elected binary `>`
+// beats the template-closing `>` and the outer template is read as a
+// comparison. Only a same-span, action-bearing, non-keyword reading of an
+// internal-DFA token is taken, so the stacks stay in lockstep.
+//
+// The reading is taken only where the stacks disagreed about how to spell
+// the same bytes: the election scanned a same-named rival of tok, and the
+// reading has tok's name too. Grammars that tell many tokens apart by lex
+// state alone (earthfile's plain and immediate string words) otherwise get
+// their stacks re-routed everywhere, away from C's trees.
+//
+// The read starts where C lexes the version: at the stack's position from,
+// before any whitespace the shared lexer skipped. Lex modes read bytes after
+// whitespace differently from bytes right after the previous token; read from
+// the token's own start, Julia's `:` in `c ? a : b` would take a reading C
+// never makes there.
+//
+// A reading that starts at the same byte but ends later cannot be shared
+// with the other stacks. wider reports that such a reading may exist, so the
+// caller can fall back to widerOwnLexModeToken if every stack dies on the
+// shared token.
+func (p *Parser) ownLexModeToken(source []byte, state StateID, tok Token, from uint32, lexicalReadSpan *uint32, dts *dfaTokenSource) (own Token, ok, wider bool) {
+	lang := p.language
+	if lang == nil || dts == nil || len(lang.LexStates) == 0 || int(state) >= len(lang.LexModes) {
+		return tok, false, false
+	}
+	if tok.Symbol == 0 || tok.Symbol == errorSymbol || tok.Missing || tok.NoLookahead || tok.ExternalScannerToken ||
+		tok.StartByte >= tok.EndByte || int(tok.StartByte) >= len(source) ||
+		tok.Symbol == lang.KeywordCaptureToken || languageKeywordReservedInState(lang, state, tok.Symbol) {
+		return tok, false, false
+	}
+	// This probe does not model included ranges with an external scanner.
+	// Decline the optional reading rather than inspect excluded source bytes.
+	if len(p.included) != 0 && (lang.ExternalScanner != nil || len(lang.ExternalSymbols) != 0) {
+		return tok, false, false
+	}
+	// Checking and scanning on every multi-stack dispatch costs too much, so
+	// without a same-named rival only the possibility of a wider reading is
+	// reported; widerOwnLexModeToken checks and scans it.
+	if !dts.electionHadSameNameRival(tok) {
+		return tok, false, true
+	}
+	if p.electedTokenReusable(dts, state, tok) {
+		return tok, false, false
+	}
+	relexed, ok := p.ownLexModeReading(source, state, tok, from, lexicalReadSpan, dts)
+	if !ok {
+		return tok, false, false
+	}
+	if relexed.EndByte > tok.EndByte {
+		return tok, false, true
+	}
+	if !dts.sameSymbolName(relexed.Symbol, tok.Symbol) {
+		return tok, false, false
+	}
+	return relexed, true, false
+}
+
+// widerOwnLexModeToken is the reading behind ownLexModeToken's wider result,
+// read only once every stack has died on the shared token. lexedIn and
+// elected are what dts.electedScan reported for tok at dispatch start.
+func (p *Parser) widerOwnLexModeToken(source []byte, state StateID, tok Token, from uint32, lexedIn StateID, elected bool, lexicalReadSpan *uint32, dts *dfaTokenSource) (Token, bool) {
+	if p.electedTokenReusableIn(state, tok, lexedIn, elected) {
+		return tok, false
+	}
+	relexed, ok := p.ownLexModeReading(source, state, tok, from, lexicalReadSpan, dts)
+	if !ok || relexed.EndByte <= tok.EndByte {
+		return tok, false
+	}
+	return relexed, true
+}
+
+// ownLexModeReading scans tok's bytes with state's own lex mode and keeps a
+// reading of another symbol that starts at tok's byte, ends no earlier, and
+// has an action in state.
+func (p *Parser) ownLexModeReading(source []byte, state StateID, tok Token, from uint32, lexicalReadSpan *uint32, dts *dfaTokenSource) (Token, bool) {
+	lang := p.language
+	relexed, scanned, abort := p.scanTokenInStackLexState(source, state, tok, from, lexicalReadSpan, dts)
+	if abort || !scanned || relexed.Symbol == 0 || relexed.Symbol == tok.Symbol || relexed.Symbol == lang.KeywordCaptureToken ||
+		relexed.StartByte != tok.StartByte || relexed.EndByte < tok.EndByte || !p.stateHasActionForSymbol(state, relexed.Symbol) {
+		return tok, false
+	}
+	// The reading covers the shared token's bytes after the same gap. A read
+	// that restarted after a whole skip token has no record of that gap.
+	relexed.setLexFlag(tokenFlagSkippedPrefix, tok.lexerSkippedPrefix())
+	relexed.lexerSkippedPrefixStart = tok.lexerSkippedPrefixStart
+	return relexed, true
+}
+
+// electedTokenReusable is ts_parser__can_reuse_first_leaf (C/parser.c:470-503)
+// for the shared token in state, with the election's winning state as the
+// state the token was lexed in. Where C would reuse the token, it lexes no
+// version of its own. The caller has ruled out an empty and a keyword-capture
+// token, so C's keyword and empty-token clauses do not apply.
+func (p *Parser) electedTokenReusable(dts *dfaTokenSource, state StateID, tok Token) bool {
+	lexedIn, ok := dts.electedScan(tok)
+	return p.electedTokenReusableIn(state, tok, lexedIn, ok)
+}
+
+// electedTokenReusableIn is electedTokenReusable with the election's winning
+// state already read, for a check made after the election cache moved on.
+func (p *Parser) electedTokenReusableIn(state StateID, tok Token, lexedIn StateID, elected bool) bool {
+	lang := p.language
+	if !elected || int(lexedIn) >= len(lang.LexModes) {
+		return false
+	}
+	mode := lang.LexModes[state]
+	entry := p.lookupAction(state, tok.Symbol)
+	return incr.FirstLeaf(mode.LexStateIndex() == noLookaheadLexState, entry != nil && len(entry.Actions) != 0,
+		mode == lang.LexModes[lexedIn], false, false, false, false, mode.ExternalLexState != 0, entry != nil && entry.Reusable)
 }
 
 // relexZeroWidthExternalTokenForStackLexState is the zero-width-external
@@ -6466,6 +6654,121 @@ func (p *Parser) cAppendVisibleSpliceWithFields(dst []*Node, fields []FieldID, n
 		dst, fields = p.cAppendVisibleSpliceWithFields(dst, fields, c, field)
 	}
 	return dst, fields
+}
+
+// cFieldsHaveNonZero reports whether any spliced child carries a field. A
+// recovery ERROR node only keeps field metadata when one does, so an all-zero
+// list never needs to be built.
+func cFieldsHaveNonZero(fields []FieldID) bool {
+	for _, f := range fields {
+		if f != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	// cErrChildTailSlots bounds how many recovery ERROR chains can extend in
+	// place at once. A chain that loses its slot is copied into a new chain on
+	// its next merge.
+	cErrChildTailSlots = 4
+	// cErrChildTailMinChildren is the size below which a merged ERROR keeps the
+	// exact-size array it always had; headroom only pays for long chains.
+	cErrChildTailMinChildren = 16
+)
+
+// cErrChildTail is one recovery ERROR chain whose backing array has headroom.
+// full[:used] is claimed by ERROR nodes, each of which holds a prefix view with
+// cap == len; full[used:] is written only through this table.
+type cErrChildTail struct {
+	full []*Node
+	used int
+}
+
+// cMergeErrorChildren returns prev.children followed by add: the child list of
+// the ERROR node that recover_to_state builds over prev.
+//
+// C before 0.27 spliced the previous ERROR's children flat, as this does. C 0.27
+// nests them in an error_repeat node (upstream f30ee2b30), which is O(1) per
+// merge. This function keeps the flat result and removes the per-token copy.
+//
+// A run of invalid tokens recovers to the same state for every token, and each
+// recovery absorbs the previous ERROR. A plain copy costs O(len(prev.children))
+// per token, and the arena keeps every superseded ERROR node, so the copies add
+// up to about n^2/2 pointers. Instead the newest list of a chain owns a backing
+// array with spare room, and the next list extends that array in place. Sibling
+// forks of one election add different trailing children after the same prev. A
+// fork whose children match what the chain already holds shares the array. A
+// fork that differs gets its own copy.
+//
+// Every returned list has cap == len, so an append on a node's own list
+// reallocates instead of writing into the spare room. This function never
+// rewrites an element a chain has claimed (below its used count). Lists of one
+// chain share their leading elements. They belong to superseded or sibling
+// ERROR nodes, which never appear in the same tree.
+//
+// Sharing is safe only while no code writes a returned list's elements in place
+// during the parse, because a later merge can still extend the chain. Passes
+// that run after result selection may write in place: the table takes no
+// further merges and is cleared at release. The transient checkpoint, the one
+// mid-parse in-place writer, stays off once recovery has entered the error
+// state.
+func cMergeErrorChildren(g *gssScratch, prev *Node, add []*Node) []*Node {
+	pc := prev.children
+	k := len(pc)
+	need := k + len(add)
+	var tails *[cErrChildTailSlots]cErrChildTail
+	var next *int
+	if g != nil {
+		tails = &g.recoveryElection.errTails
+		next = &g.recoveryElection.errTailNext
+	}
+	if tails != nil && k > 0 && len(add) > 0 {
+		for i := range tails {
+			t := &tails[i]
+			if t.used < k || len(t.full) == 0 || &t.full[0] != &pc[0] {
+				continue
+			}
+			claimed := min(t.used-k, len(add))
+			if !cSameNodes(t.full[k:k+claimed], add[:claimed]) {
+				break // a diverging sibling owns the headroom; copy below
+			}
+			if need <= t.used {
+				return t.full[:need:need]
+			}
+			if need > len(t.full) {
+				grown := make([]*Node, need+need/2+8)
+				copy(grown, t.full[:t.used])
+				t.full = grown
+			}
+			copy(t.full[t.used:need], add[claimed:])
+			t.used = need
+			return t.full[:need:need]
+		}
+	}
+	if tails == nil || need < cErrChildTailMinChildren {
+		merged := make([]*Node, need)
+		copy(merged, pc)
+		copy(merged[k:], add)
+		return merged
+	}
+	full := make([]*Node, need+need/2+8)
+	copy(full, pc)
+	copy(full[k:], add)
+	slot := *next % cErrChildTailSlots
+	*next = *next + 1
+	tails[slot] = cErrChildTail{full: full, used: need}
+	return full[:need:need]
+}
+
+func cSameNodes(a, b []*Node) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // appendZeroFields pads a field list for children that carry no field.

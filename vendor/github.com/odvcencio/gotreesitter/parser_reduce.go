@@ -1,7 +1,6 @@
 package gotreesitter
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 	"time"
@@ -587,7 +586,7 @@ func (p *Parser) applyActionWithReduceChain(source []byte, s *glrStack, act Pars
 		return false
 	}
 	p.applyReduceActionDispatch(source, s, act, tok, anyReduced, nodeCount, arena, entryScratch, gssScratch, tmpEntries, deferParentLinks, trackChildErrors)
-	if tok.NoLookahead || s == nil || s.dead || s.accepted || s.shifted {
+	if tok.NoLookahead || s == nil || s.dead || s.accepted || s.shifted || p.hasPendingReductionContinuations() {
 		return false
 	}
 	return p.chainSingleReduceActions(source, s, tok, anyReduced, nodeCount, arena, entryScratch, gssScratch, tmpEntries, deferParentLinks, trackChildErrors)
@@ -700,7 +699,7 @@ func (s *conflictReduceFrontierScratch) add(key frontierReduceKey, flag uint8) {
 }
 
 func (p *Parser) completeConflictReduceFrontier(source []byte, s *glrStack, tok Token, seed conflictReduceFrontierSeed, liveStacks, maxLiveStacks int, allocBranchOrder func() uint64, anyReduced *bool, nodeCount *int, arena *nodeArena, entryScratch *glrEntryScratch, gssScratch *gssScratch, tmpEntries *[]stackEntry, deferParentLinks bool, trackChildErrors *bool) {
-	if p == nil || p.language == nil || tok.NoLookahead || s == nil || s.dead || s.accepted || s.shifted || s.cPaused {
+	if p == nil || p.language == nil || tok.NoLookahead || s == nil || s.dead || s.accepted || s.shifted || s.cPaused || p.hasPendingReductionContinuations() {
 		return
 	}
 	// Mirror of the C runtime's version-window discipline
@@ -883,6 +882,13 @@ func (p *Parser) completeConflictReduceFrontier(source []byte, s *glrStack, tok 
 		return true
 	}
 	for step := 1; step <= maxConflictReduceFrontierActions; step++ {
+		// Unreduced alternatives need same-token publication. Terminal
+		// frontier outputs have already consumed the token; retain this
+		// frontier's cycle history while its bounded primary walk finishes.
+		if p.language.legacyReductionContinuationsCertified && len(p.pendingForkStacks) != 0 {
+			return
+		}
+
 		if s.dead || s.accepted || s.shifted || s.cPaused || s.depth() == 0 {
 			return
 		}
@@ -1370,14 +1376,14 @@ func (p *Parser) retryStructuralTopLevelResyncAdvanceAllowed(tok Token) bool {
 //   - resyncAdvance: resynced and folded the current token into the ERROR;
 //     caller advances to the next token.
 func (p *Parser) tryResyncErrorRecovery(source []byte, s *glrStack, tok Token, nodeCount *int, arena *nodeArena, entryScratch *glrEntryScratch, gssScratch *gssScratch, trackChildErrors *bool) int {
-	return p.tryResyncErrorRecoveryMode(source, s, tok, nodeCount, arena, entryScratch, gssScratch, trackChildErrors, false)
+	return p.tryResyncErrorRecoveryMode(source, s, tok, nodeCount, arena, entryScratch, gssScratch, trackChildErrors, false, nil)
 }
 
 func (p *Parser) tryOpportunisticTopLevelResyncRecovery(source []byte, s *glrStack, tok Token, nodeCount *int, arena *nodeArena, entryScratch *glrEntryScratch, gssScratch *gssScratch, trackChildErrors *bool) int {
-	return p.tryResyncErrorRecoveryMode(source, s, tok, nodeCount, arena, entryScratch, gssScratch, trackChildErrors, true)
+	return p.tryResyncErrorRecoveryMode(source, s, tok, nodeCount, arena, entryScratch, gssScratch, trackChildErrors, true, nil)
 }
 
-func (p *Parser) tryResyncErrorRecoveryMode(source []byte, s *glrStack, tok Token, nodeCount *int, arena *nodeArena, entryScratch *glrEntryScratch, gssScratch *gssScratch, trackChildErrors *bool, opportunisticRetryOnly bool) int {
+func (p *Parser) tryResyncErrorRecoveryMode(source []byte, s *glrStack, tok Token, nodeCount *int, arena *nodeArena, entryScratch *glrEntryScratch, gssScratch *gssScratch, trackChildErrors *bool, opportunisticRetryOnly bool, dts *dfaTokenSource) int {
 	if p == nil || s == nil || arena == nil || tok.Symbol == 0 {
 		return resyncNone
 	}
@@ -1456,7 +1462,7 @@ func (p *Parser) tryResyncErrorRecoveryMode(source []byte, s *glrStack, tok Toke
 		}
 		poppedNodes = append(poppedNodes, node)
 	}
-	if !languageScoped && opportunisticRetryOnly && opportunisticRetryAllowed && p.tryReplayTopLevelRecovery(source, s, tok, recoverState, poppedNodes, entryScratch, gssScratch) {
+	if !languageScoped && opportunisticRetryOnly && opportunisticRetryAllowed && p.tryReplayTopLevelRecovery(s, tok, recoverState, poppedNodes, entryScratch, gssScratch) {
 		if p.glrTrace {
 			fmt.Printf("      -> LEGAL-REPLAY-RESYNC tok=%d recover_state=%d popped=%d depth=%d\n",
 				tok.Symbol, recoverState, len(poppedNodes), s.depth())
@@ -1556,14 +1562,46 @@ func (p *Parser) tryResyncErrorRecoveryMode(source []byte, s *glrStack, tok Toke
 		}
 	}
 
+	if status == resyncRetry && !languageScoped && opportunisticRetryOnly && opportunisticRetryAllowed && recoverState == initialState && len(poppedNodes) > preservedEnd && dts != nil && int(tok.EndByte) == dts.lexer.pos && tok.EndByte > tok.StartByte && !tok.ExternalScannerToken && !tok.Missing && realTokenAttachmentGapIsParserPadding(source, s, tok, p.included, p.lineContinuationEscapeByte()) {
+		st := s.top().state
+		next, _, _, _ := dts.scanPreferredTokenForState(st)
+		neutral, _, _, _ := dts.scanPreferredTokenForState(0)
+		if next.StartByte == tok.EndByte && next.EndByte > next.StartByte && next.Symbol != 0 && next.Symbol == neutral.Symbol && next.StartByte == neutral.StartByte && next.EndByte == neutral.EndByte {
+			retryIdx := p.lookupActionIndex(gotoState, tok.Symbol)
+			if retryIdx == 0 || len(p.language.ParseActions[retryIdx].Actions) != 1 {
+				goto originalResync
+			}
+			retryAction := p.language.ParseActions[retryIdx].Actions[0]
+			if retryAction.Type != ParseActionShift || retryAction.Extra {
+				goto originalResync
+			}
+			retry, _, _, _ := dts.scanPreferredTokenForState(retryAction.State)
+			if retry.StartByte != next.StartByte || retry.EndByte <= next.EndByte || retry.Symbol == next.Symbol {
+				goto originalResync
+			}
+			idx := p.lookupActionIndex(st, next.Symbol)
+			if idx != 0 && len(p.language.ParseActions[idx].Actions) == 1 && p.language.ParseActions[idx].Actions[0].Type == ParseActionShift && !p.language.ParseActions[idx].Actions[0].Extra {
+				p.pushOrExtendErrorNode(s, st, tok, nodeCount, arena, entryScratch, gssScratch, trackChildErrors, true)
+				return resyncAdvance
+			}
+		}
+	}
+originalResync:
 	errChildren := make([]*Node, 0, len(poppedNodes)-preservedEnd+1)
-	for _, n := range poppedNodes[preservedEnd:] {
+	for i, n := range poppedNodes[preservedEnd:] {
 		// A popped node can be one of pushOrExtendErrorNode's plain-token ERROR
 		// wrappers (see errorNodeOpenForAbsorption). Splice its children in
 		// directly instead of nesting the wrapper, so the rebuilt ERROR here
 		// gets the absorbed tokens as its own direct children — matching C's
 		// error_repeat hoist at the point the outer ERROR is finally built.
-		if n != nil && len(n.children) > 0 && errorNodeOpenForAbsorption(n) {
+		//
+		// A leading ERROR (typically the one an earlier resync pushed) is
+		// spliced the same way whatever its children are, as
+		// C/parser.c:1225 ts_parser__recover_to_state splices the children of
+		// the error tree that ts_stack_pop_error returns. Without this each
+		// retry wraps the previous ERROR once more and the depth grows with
+		// the input.
+		if n != nil && len(n.children) > 0 && (errorNodeOpenForAbsorption(n) || (i == 0 && n.symbol == errorSymbol && !n.isMissing())) {
 			errChildren = append(errChildren, n.children...)
 			continue
 		}
@@ -1578,23 +1616,26 @@ func (p *Parser) tryResyncErrorRecoveryMode(source []byte, s *glrStack, tok Toke
 		n.clearRecoveryPlaceholderExtra()
 		errChildren = append(errChildren, n)
 	}
-	if status == resyncAdvance {
-		// Structural-recovery retries absorb the failed suffix, including
-		// bytes skipped before its lookahead. Ordinary resynchronization
-		// still requires the lookahead to follow the stack without a gap.
-		if opportunisticAdvanceAllowed && tok.StartByte > s.byteOffset && !realTokenAttachmentGapIsParserPadding(source, s, tok, p.included, p.lineContinuationEscapeByte()) {
-			gap := newLeafNodeInArena(arena, errorSymbol, true, s.byteOffset, tok.StartByte, p.parserStackEndPoint(s), tok.StartPoint)
-			p.stampCompactPackedGSSZeroChildReceipt(&gap.rawShape)
-			gap.setHasError(true)
-			if perfCountersEnabled {
-				perfRecordErrorNode()
-			}
-			errChildren = append(errChildren, gap)
-			if nodeCount != nil {
-				*nodeCount = *nodeCount + 1
-			}
-			s.byteOffset = tok.StartByte
+	// Structural-recovery retries absorb the failed suffix, including bytes
+	// skipped before its lookahead, whether the lookahead is folded in
+	// (advance) or retried after the ERROR (retry). Ordinary
+	// resynchronization still requires the lookahead to follow the stack
+	// without a gap.
+	absorbGap := (status == resyncAdvance && opportunisticAdvanceAllowed) || (status == resyncRetry && opportunisticRetryAllowed)
+	if absorbGap && tok.StartByte > s.byteOffset && !realTokenAttachmentGapIsParserPadding(source, s, tok, p.included, p.lineContinuationEscapeByte()) {
+		gap := newLeafNodeInArena(arena, errorSymbol, true, s.byteOffset, tok.StartByte, p.parserStackEndPoint(s), tok.StartPoint)
+		p.stampCompactPackedGSSZeroChildReceipt(&gap.rawShape)
+		gap.setHasError(true)
+		if perfCountersEnabled {
+			perfRecordErrorNode()
 		}
+		errChildren = append(errChildren, gap)
+		if nodeCount != nil {
+			*nodeCount = *nodeCount + 1
+		}
+		s.byteOffset = tok.StartByte
+	}
+	if status == resyncAdvance {
 		if !p.guardRealTokenAttachmentGap(source, s, tok, "resync") {
 			return resyncNone
 		}
@@ -1883,7 +1924,7 @@ func (p *Parser) sameAliasTokenShape(a, b Symbol) bool {
 	return am.Visible && bm.Visible && am.Named == bm.Named && uint32(ai) < p.language.TokenCount && uint32(bi) < p.language.TokenCount
 }
 
-func (p *Parser) tryReplayTopLevelRecovery(source []byte, s *glrStack, tok Token, recoverState StateID, poppedNodes []*Node, entryScratch *glrEntryScratch, gssScratch *gssScratch) bool {
+func (p *Parser) tryReplayTopLevelRecovery(s *glrStack, tok Token, recoverState StateID, poppedNodes []*Node, entryScratch *glrEntryScratch, gssScratch *gssScratch) bool {
 	if p == nil || s == nil || p.language == nil || len(poppedNodes) == 0 {
 		return false
 	}
@@ -1892,7 +1933,7 @@ func (p *Parser) tryReplayTopLevelRecovery(source []byte, s *glrStack, tok Token
 			return false
 		}
 	}
-	split, targets, ok := p.findTopLevelReplaySplit(source, recoverState, poppedNodes, tok.Symbol)
+	split, targets, ok := p.findTopLevelReplaySplit(recoverState, poppedNodes, tok.Symbol)
 	if !ok {
 		return false
 	}
@@ -1930,63 +1971,23 @@ func (p *Parser) tryReplayTopLevelRecovery(source []byte, s *glrStack, tok Token
 	return true
 }
 
-func (p *Parser) findTopLevelReplaySplit(source []byte, recoverState StateID, poppedNodes []*Node, lookahead Symbol) (int, []StateID, bool) {
-	// The fully degenerate split (split == len(poppedNodes), i.e. a
-	// zero-length suffix) leaves EVERY popped node unchased: none of them
-	// are validated by walking the automaton, they are simply re-attached
-	// as unvalidated "extra" top-level siblings (see tryReplayTopLevelRecovery).
-	// That trivially succeeds whenever the lookahead can merely START a new
-	// top-level construct (already checked by the caller), regardless of
-	// whether the popped fragments ever combined into anything grammatically
-	// complete — which silently discards a real parse failure (e.g. a class
-	// body missing its terminating ';') instead of wrapping it in an ERROR.
+func (p *Parser) findTopLevelReplaySplit(recoverState StateID, poppedNodes []*Node, lookahead Symbol) (int, []StateID, bool) {
+	// The fully degenerate split (split == len(poppedNodes), a zero-length
+	// suffix) walks no GOTO or SHIFT at all. It re-attaches every popped node
+	// as an extra top-level sibling (see tryReplayTopLevelRecovery), and it
+	// succeeds whenever the lookahead can start a new top-level construct,
+	// which the caller has already checked. A fragment that never became
+	// anything complete, such as a JSX element followed by a number or an
+	// HTML end tag with no open element, then lands in the tree with no ERROR
+	// node, so the tree reports HasError()==false where C reports an error.
 	//
-	// Every OTHER split (< len(poppedNodes)) requires its suffix to walk a
-	// real GOTO/SHIFT chain through the automaton and land in a state that
-	// accepts the lookahead — that is itself a meaningful validity check, so
-	// it stays unrestricted; it is what correctly rescues legitimate GLR
-	// ambiguity-resolution dead ends (e.g. constructor-name-vs-declaration
-	// forks that transiently merge into a state that can't see the next
-	// token, such as `extern std::string foo();`) without ever touching an
-	// ERROR node.
-	//
-	// We only gate the fully degenerate case, and only on AFFIRMATIVE
-	// evidence of truncation: the popped span's source text contains a
-	// brace ('{' or '}'). This closes the brace-carrying subclass of
-	// truncation only — a class/struct/function body that closed cleanly
-	// but whose enclosing declaration never reached a legal end (e.g. a
-	// missing ';' after `class C { ... }`). It is NOT a general truncation
-	// detector: brace-free top-level truncations (a bodyless
-	// `class C : public D` missing its ';', a truncated `using X = int`,
-	// an un-terminated template forward declaration, etc.) carry no brace
-	// in the popped span, so the degenerate split is still accepted and
-	// those cases still false-clean — identical, not worse than, base
-	// behavior before this change; not fixed by it either. Empirically
-	// (LLVM + tree-sitter-cpp corpus walk), legitimate GLR-rescue popped
-	// spans (e.g. a constructor-name-vs-declaration fork that transiently
-	// dead-ends, `extern std::string foo();`) are brace-free, so this
-	// narrower check leaves that rescue path intact.
-	//
-	// The scan is a raw byte search, not token-aware: a '{'/'}' inside a
-	// string or comment literal within the popped span would also count as
-	// "evidence" and could in principle cause an over-eager rejection of a
-	// degenerate split that was otherwise legal. In practice this has not
-	// been observed to cause a false rejection on valid code (~20 adversarial
-	// brace-in-string/comment probes against the corpus produced zero
-	// flips): whenever the popped span is genuinely valid, a smaller,
-	// non-degenerate split with a real GOTO/SHIFT-validated suffix chain
-	// almost always exists and is tried first (the loop below tries
-	// split=0..len(poppedNodes) in order), so the degenerate case is only
-	// ever reached — and only ever needs gating — when it is the sole
-	// candidate. A pathological grammar/input combination where the ONLY
-	// viable split is the degenerate one AND the popped span's only brace
-	// is inside a string/comment remains a theoretical false-rejection
-	// gap; it has not been demonstrated in practice.
-	degenerate := len(poppedNodes)
-	rejectDegenerate := poppedSpanHasBraceEvidence(source, poppedNodes)
+	// A nonempty suffix is validated by a GOTO/SHIFT chain, but its prefix
+	// is still reattached without a transition. Only genuine extras can be
+	// left in that prefix. Otherwise a broken declaration followed by a
+	// valid token can also be published without an ERROR node.
 	for split := 0; split <= len(poppedNodes); split++ {
-		if split == degenerate && rejectDegenerate {
-			continue
+		if split > 0 && !poppedNodes[split-1].isExtra() {
+			break
 		}
 		state := recoverState
 		targets := make([]StateID, 0, len(poppedNodes)-split)
@@ -2005,27 +2006,6 @@ func (p *Parser) findTopLevelReplaySplit(source []byte, recoverState StateID, po
 		}
 	}
 	return 0, nil, false
-}
-
-// poppedSpanHasBraceEvidence reports whether any popped node's source span
-// contains a '{' or '}' byte. See findTopLevelReplaySplit for why this is
-// used as affirmative evidence that a degenerate (fully unvalidated) replay
-// would silently swallow a genuine truncation rather than rescue a spurious
-// GLR dead end.
-func poppedSpanHasBraceEvidence(source []byte, poppedNodes []*Node) bool {
-	for _, n := range poppedNodes {
-		if n == nil {
-			continue
-		}
-		s, e := n.startByte, n.endByte
-		if e > uint32(len(source)) || s >= e {
-			continue
-		}
-		if bytes.IndexByte(source[s:e], '{') >= 0 || bytes.IndexByte(source[s:e], '}') >= 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func (p *Parser) replayTopLevelNodeTarget(state StateID, n *Node) (StateID, bool) {
@@ -2191,6 +2171,12 @@ func (p *Parser) chainSingleReduceActions(source []byte, s *glrStack, tok Token,
 			if s.dead || s.accepted || s.shifted {
 				return false
 			}
+			if p.hasPendingReductionContinuations() {
+				if perfCountersEnabled {
+					perfRecordReduceChainBreakMulti()
+				}
+				return false
+			}
 		case ParseActionShift:
 			if perfCountersEnabled {
 				perfRecordReduceChainBreakShift()
@@ -2325,6 +2311,12 @@ func (p *Parser) chainSingleReduceActionsClassifiedHinted(source []byte, s *glrS
 			}
 			return false
 		}
+		if p.hasPendingReductionContinuations() {
+			if perfCountersEnabled {
+				perfRecordReduceChainBreakMulti()
+			}
+			return false
+		}
 	}
 	if perfCountersEnabled {
 		perfRecordReduceChainHintLimit()
@@ -2373,6 +2365,12 @@ func (p *Parser) chainSingleReduceActionsClassifiedDefault(source []byte, s *glr
 			if s.dead || s.accepted || s.shifted {
 				return false
 			}
+			if p.hasPendingReductionContinuations() {
+				if perfCountersEnabled {
+					perfRecordReduceChainBreakMulti()
+				}
+				return false
+			}
 		case classifiedParseActionSingleShift:
 			if perfCountersEnabled {
 				perfRecordReduceChainBreakShift()
@@ -2411,6 +2409,12 @@ func (p *Parser) chainSingleReduceActionsClassifiedBenchmarkOnly(source []byte, 
 			}
 			p.applyReduceActionDispatch(source, s, classified.action, tok, anyReduced, nodeCount, arena, entryScratch, gssScratch, tmpEntries, deferParentLinks, trackChildErrors)
 			if s.dead || s.accepted || s.shifted {
+				return false
+			}
+			if p.hasPendingReductionContinuations() {
+				if perfCountersEnabled {
+					perfRecordReduceChainBreakMulti()
+				}
 				return false
 			}
 		case classifiedParseActionSingleShift:
@@ -2496,6 +2500,13 @@ func (p *Parser) chainSingleReduceActionsProfiled(source []byte, s *glrStack, to
 				default:
 					p.ambiguityProfile.recordReduceChainRun(chainStartState, tok.Symbol, reduceChainTerminalState(s, currentState), classifiedParseActionSingleReduce, chainLen, chainLen, classHits, time.Since(chainStart).Nanoseconds(), reduceChainStopDead)
 				}
+				return false
+			}
+			if p.hasPendingReductionContinuations() {
+				if perfCountersEnabled {
+					perfRecordReduceChainBreakMulti()
+				}
+				p.ambiguityProfile.recordReduceChainRun(chainStartState, tok.Symbol, reduceChainTerminalState(s, currentState), classifiedParseActionSingleReduce, chainLen, chainLen, classHits, time.Since(chainStart).Nanoseconds(), reduceChainStopMulti)
 				return false
 			}
 		case ParseActionShift:
@@ -2616,6 +2627,13 @@ func (p *Parser) chainSingleReduceActionsClassifiedHintedProfiled(source []byte,
 			}
 			return false
 		}
+		if p.hasPendingReductionContinuations() {
+			if perfCountersEnabled {
+				perfRecordReduceChainBreakMulti()
+			}
+			p.ambiguityProfile.recordReduceChainRun(chainStartState, tok.Symbol, reduceChainTerminalState(s, currentState), classifiedParseActionSingleReduce, chainLen, chainLen, classHits, time.Since(chainStart).Nanoseconds(), reduceChainStopMulti)
+			return false
+		}
 	}
 	if perfCountersEnabled {
 		perfRecordReduceChainHintLimit()
@@ -2675,6 +2693,13 @@ func (p *Parser) chainSingleReduceActionsClassifiedProfiledDefault(source []byte
 				default:
 					p.ambiguityProfile.recordReduceChainRun(chainStartState, tok.Symbol, reduceChainTerminalState(s, currentState), classifiedParseActionSingleReduce, chainLen, chainLen, classHits, time.Since(chainStart).Nanoseconds(), reduceChainStopDead)
 				}
+				return false
+			}
+			if p.hasPendingReductionContinuations() {
+				if perfCountersEnabled {
+					perfRecordReduceChainBreakMulti()
+				}
+				p.ambiguityProfile.recordReduceChainRun(chainStartState, tok.Symbol, reduceChainTerminalState(s, currentState), classifiedParseActionSingleReduce, chainLen, chainLen, classHits, time.Since(chainStart).Nanoseconds(), reduceChainStopMulti)
 				return false
 			}
 		case classifiedParseActionSingleShift:
@@ -2847,9 +2872,10 @@ func (p *Parser) applyShiftAction(s *glrStack, act ParseAction, tok Token, nodeC
 		if isMissing {
 			leaf.setMissing(true)
 			leaf.setHasError(true)
+			p.retainExternalFallbackMissingFlags = true
 			if tok.missingDependencyExact() {
 				dependency, exact := p.missingNodeDependencyFromToken(tok)
-				if !exact || arena == nil || !arena.setMissingNodeDependency(leaf, dependency) {
+				if !exact || arena == nil || !arena.setNewMissingNodeDependency(leaf, dependency) {
 					leaf.setDirty(true)
 				}
 			}
@@ -3846,12 +3872,6 @@ func rawShapeForStackEntry(arena *nodeArena, entry stackEntry) (*rawShape, bool)
 
 const cStackMaxIteratorCount = 64
 
-type cReduceStackIterator struct {
-	node         *gssNode
-	revPath      []stackEntry
-	subtreeCount int
-}
-
 func cStackLinkCountsAsSubtree(entry stackEntry) bool {
 	return !stackEntryHasNode(entry) || !stackEntryNodeIsExtra(entry)
 }
@@ -3865,19 +3885,89 @@ func appendCStackSliceOrderReduceFork(forks []reduceFork, fork reduceFork) []red
 	return append(forks, fork)
 }
 
-// cWaveReduceWindowsFromGSS ports stack__iter as used by
+// cWaveScratch holds the buffers that cWaveReduceWindowsFromGSSInto reuses
+// between calls. Everything it returns stays valid only until the next call
+// that uses the same scratch, or until reset.
+type cWaveScratch struct {
+	iterators []cWaveIterator
+	links     []cWaveLink
+	windows   []stackEntry
+	forks     []reduceFork
+	// used* are the longest lengths the buffers reached since the last reset.
+	// Nothing past them has been written, so reset clears only that part.
+	usedIterators, usedLinks, usedWindows, usedForks int
+}
+
+// cWaveIterator is one live iterator of the wave. It keeps its popped links in
+// a shared tree (cWaveScratch.links) instead of a private slice, so a clone
+// shares its parent's prefix and costs one iterator slot and no copy.
+type cWaveIterator struct {
+	node         *gssNode
+	link         int32 // newest popped link, or -1 before the first pop
+	popped       int32 // number of links on the path from link to the root of the tree
+	subtreeCount int
+}
+
+type cWaveLink struct {
+	entry stackEntry
+	prev  int32
+}
+
+const (
+	// maxRetainedCWaveScratch is the most entries a wave buffer keeps across a
+	// reset. Links (24 bytes), windows (16) and forks (40) then hold about
+	// 320 KB per pooled scratch at most; the iterator buffer never outgrows
+	// cStackMaxIteratorCount entries. Like the heap arrays they replace, the
+	// buffers are not billed to allocatedBytes.
+	maxRetainedCWaveScratch = 4096
+	// minCWaveWindowSlots is the first size of the window buffer. It covers the
+	// windows of a typical pop, and a call-local scratch pays for no more.
+	minCWaveWindowSlots = 16
+)
+
+// reset drops the references the buffers hold. A buffer that grew past
+// maxRetainedCWaveScratch entries is released instead of kept.
+func (w *cWaveScratch) reset() {
+	clear(w.iterators[:w.usedIterators])
+	clear(w.links[:w.usedLinks])
+	clear(w.windows[:w.usedWindows])
+	clear(w.forks[:w.usedForks])
+	w.usedIterators, w.usedLinks, w.usedWindows, w.usedForks = 0, 0, 0, 0
+	if cap(w.iterators) > maxRetainedCWaveScratch {
+		w.iterators = nil
+	}
+	if cap(w.links) > maxRetainedCWaveScratch {
+		w.links = nil
+	}
+	if cap(w.windows) > maxRetainedCWaveScratch {
+		w.windows = nil
+	}
+	if cap(w.forks) > maxRetainedCWaveScratch {
+		w.forks = nil
+	}
+	w.iterators, w.links, w.windows, w.forks = w.iterators[:0], w.links[:0], w.windows[:0], w.forks[:0]
+}
+
+// cWaveReduceWindowsFromGSSInto ports stack__iter as used by
 // ts_stack_pop_count. C advances one physical iterator wave at a time. It
 // keeps link 0 in the current slot and appends links 1..N in link order.
 // Appended iterators wait for the next wave, and the live iterator set never
 // exceeds MAX_ITERATOR_COUNT. Completed paths use stack__add_slice order, so
 // every path with the same pop target stays in one physical version group.
-func cWaveReduceWindowsFromGSS(s *glrStack, childCount int) []reduceFork {
+//
+// It takes its buffers from w, so a call allocates only while w is still
+// growing. The forks and their windows alias w; the caller must finish with
+// them before the next call on w.
+func cWaveReduceWindowsFromGSSInto(s *glrStack, childCount int, w *cWaveScratch) []reduceFork {
 	if s == nil || s.gss.head == nil || childCount < -1 {
 		return nil
 	}
 
-	iterators := []cReduceStackIterator{{node: s.gss.head}}
-	var forks []reduceFork
+	iterators := append(w.iterators[:0], cWaveIterator{node: s.gss.head, link: -1})
+	links := w.links[:0]
+	windows := w.windows[:0]
+	forks := w.forks[:0]
+	maxIterators := len(iterators)
 	for len(iterators) > 0 {
 		for i, waveSize := 0, len(iterators); i < waveSize; {
 			iterator := iterators[i]
@@ -3886,9 +3976,19 @@ func cWaveReduceWindowsFromGSS(s *glrStack, childCount int) []reduceFork {
 			// linkless base regardless of the paths' differing lengths.
 			complete := node != nil && (iterator.subtreeCount == childCount || (childCount == -1 && node.prev == nil && node.extraLinkCount == 0))
 			if complete {
-				window := make([]stackEntry, len(iterator.revPath))
-				for j := range iterator.revPath {
-					window[j] = iterator.revPath[len(iterator.revPath)-1-j]
+				n := int(iterator.popped)
+				if windows == nil || len(windows)+n > cap(windows) {
+					// Windows carved earlier keep the old array alive and stay
+					// valid; the new array starts empty.
+					windows = make([]stackEntry, 0, max(2*cap(windows), n, minCWaveWindowSlots))
+				}
+				start := len(windows)
+				windows = windows[:start+n]
+				window := windows[start : start+n : start+n]
+				// The newest link is the deepest entry, so it fills the
+				// window first.
+				for j, l := 0, iterator.link; l >= 0; j, l = j+1, links[l].prev {
+					window[j] = links[l].entry
 				}
 				forks = appendCStackSliceOrderReduceFork(forks, reduceFork{
 					window:   window,
@@ -3908,7 +4008,7 @@ func cWaveReduceWindowsFromGSS(s *glrStack, childCount int) []reduceFork {
 			}
 			if linkCount == 0 {
 				copy(iterators[i:], iterators[i+1:])
-				iterators[len(iterators)-1] = cReduceStackIterator{}
+				iterators[len(iterators)-1] = cWaveIterator{}
 				iterators = iterators[:len(iterators)-1]
 				waveSize--
 				continue
@@ -3919,12 +4019,11 @@ func cWaveReduceWindowsFromGSS(s *glrStack, childCount int) []reduceFork {
 					continue
 				}
 				prev, entry := node.link(linkIndex)
-				clonePath := make([]stackEntry, len(iterator.revPath), len(iterator.revPath)+1)
-				copy(clonePath, iterator.revPath)
-				clonePath = append(clonePath, entry)
-				clone := cReduceStackIterator{
+				links = append(links, cWaveLink{entry: entry, prev: iterator.link})
+				clone := cWaveIterator{
 					node:         prev,
-					revPath:      clonePath,
+					link:         int32(len(links) - 1),
+					popped:       iterator.popped + 1,
 					subtreeCount: iterator.subtreeCount,
 				}
 				// C counts a null subtree as one popped subtree. The only
@@ -3933,11 +4032,14 @@ func cWaveReduceWindowsFromGSS(s *glrStack, childCount int) []reduceFork {
 					clone.subtreeCount++
 				}
 				iterators = append(iterators, clone)
+				maxIterators = max(maxIterators, len(iterators))
 			}
 
 			prev, entry := node.link(0)
+			links = append(links, cWaveLink{entry: entry, prev: iterator.link})
 			iterator.node = prev
-			iterator.revPath = append(iterator.revPath, entry)
+			iterator.link = int32(len(links) - 1)
+			iterator.popped++
 			if cStackLinkCountsAsSubtree(entry) {
 				iterator.subtreeCount++
 			}
@@ -3945,7 +4047,59 @@ func cWaveReduceWindowsFromGSS(s *glrStack, childCount int) []reduceFork {
 			i++
 		}
 	}
+	w.usedIterators = max(w.usedIterators, maxIterators)
+	w.usedLinks = max(w.usedLinks, len(links))
+	w.usedWindows = max(w.usedWindows, len(windows))
+	w.usedForks = max(w.usedForks, len(forks))
+	w.iterators, w.links, w.windows, w.forks = iterators[:0], links[:0], windows[:0], forks[:0]
 	return forks
+}
+
+// cWaveReduceWindowsFromGSS is cWaveReduceWindowsFromGSSInto with a scratch of
+// its own, for callers that keep the forks past the next reduction. The forks
+// and windows it returns belong to the caller alone: no later call changes
+// them.
+func cWaveReduceWindowsFromGSS(s *glrStack, childCount int) []reduceFork {
+	var w cWaveScratch
+	return cWaveReduceWindowsFromGSSInto(s, childCount, &w)
+}
+
+// selectCWaveReduceForks keeps one fork from each run of allForks that shares a
+// pop target (reduceForksSameChildSelectionGroup) and returns the kept forks in
+// run order. A later fork in a run replaces the kept one only when
+// prefer(candidate, incumbent) is negative, so the first fork wins every tie.
+// It reports whether any run held more than one fork.
+//
+// The kept forks overwrite the front of allForks, so the call allocates nothing
+// and the result shares allForks's backing array. Every earlier run keeps at
+// least one fork, so the write index never passes the start of the run being
+// read. Work-count builds read every run afterwards: there each run is copied to
+// *groups before the writes can reach it.
+func selectCWaveReduceForks(allForks []reduceFork, prefer func(candidate, incumbent reduceFork) int, groups *[][]reduceFork) (kept []reduceFork, ambiguous bool) {
+	n := 0
+	for start := 0; start < len(allForks); {
+		end := start + 1
+		for end < len(allForks) && reduceForksSameChildSelectionGroup(allForks[start], allForks[end]) {
+			end++
+		}
+		group := allForks[start:end]
+		if len(group) > 1 {
+			ambiguous = true
+		}
+		selected := 0
+		for i := 1; i < len(group); i++ {
+			if prefer(group[i], group[selected]) < 0 {
+				selected = i
+			}
+		}
+		if workCountInstrumentationEnabled && groups != nil {
+			*groups = append(*groups, append([]reduceFork(nil), group...))
+		}
+		allForks[n] = group[selected]
+		n++
+		start = end
+	}
+	return allForks[:n], ambiguous
 }
 
 func reduceWindowsFromGSS(s *glrStack, childCount int, maxForks int) []reduceFork {
@@ -4675,30 +4829,26 @@ func (p *Parser) applyReduceActionFromGSS(source []byte, s *glrStack, act ParseA
 func (p *Parser) applyReduceActionForked(source []byte, s *glrStack, act ParseAction, tok Token, anyReduced *bool, nodeCount *int, arena *nodeArena, entryScratch *glrEntryScratch, gssScratch *gssScratch, tmpEntries *[]stackEntry, _ []stackEntry, deferParentLinks bool, trackChildErrors bool) {
 	var forks []reduceFork
 	var packedGroups [][]reduceFork
-	if p.compactPackedGSSVersionOrderEnabled() {
+	packedVersionOrder := p.compactPackedGSSVersionOrderEnabled()
+	if packedVersionOrder {
 		// The certified action-cell transaction keeps its source version
 		// unchanged while these outputs are built. Enumerate every pop slice in
 		// C's iterator-wave order; the transaction then groups and selects the
-		// same-pop candidates before it publishes physical versions.
-		allForks := cWaveReduceWindowsFromGSS(s, int(act.ChildCount))
-		for start := 0; start < len(allForks); {
-			end := start + 1
-			for end < len(allForks) && reduceForksSameChildSelectionGroup(allForks[start], allForks[end]) {
-				end++
-			}
-			group := allForks[start:end]
-			if len(group) > 1 && p.mergeScratch != nil {
-				p.mergeScratch.policyPruned = true
-			}
-			selected := 0
-			for i := 1; i < len(group); i++ {
-				if p.reduceForkWindowPreference(arena, act, group[i], group[selected]) < 0 {
-					selected = i
-				}
-			}
-			packedGroups = append(packedGroups, group)
-			forks = append(forks, group[selected])
-			start = end
+		// same-pop candidates before it publishes physical versions. The forks
+		// live in the parse's scratch and stay valid until the next reduction
+		// that uses it. Work-count builds run this same path.
+		var allForks []reduceFork
+		if gssScratch != nil {
+			allForks = cWaveReduceWindowsFromGSSInto(s, int(act.ChildCount), &gssScratch.cWave)
+		} else {
+			allForks = cWaveReduceWindowsFromGSS(s, int(act.ChildCount))
+		}
+		var ambiguous bool
+		forks, ambiguous = selectCWaveReduceForks(allForks, func(candidate, incumbent reduceFork) int {
+			return p.reduceForkWindowPreference(arena, act, candidate, incumbent)
+		}, &packedGroups)
+		if ambiguous && p.mergeScratch != nil {
+			p.mergeScratch.policyPruned = true
 		}
 	} else {
 		forks = p.selectedReduceWindowsFromGSS(arena, act, s, int(act.ChildCount), maxStacksPerMergeKey)
@@ -4837,7 +4987,7 @@ func (p *Parser) applyReduceActionForked(source []byte, s *glrStack, act ParseAc
 		if workCountInstrumentationEnabled {
 			workCountTopologyCommitVersion(&clone) // work-count-assembly: topology packed-clone commit seam
 		}
-		if len(packedGroups) != 0 {
+		if packedVersionOrder {
 			primaryPackedMergeEligible := s != nil && !s.dead && !clone.dead && !s.accepted && !clone.accepted &&
 				s.entries == nil && clone.entries == nil && s.gss.head != nil && clone.gss.head != nil &&
 				stacksHeaderEquivalent(s, &clone) && gssMainCanMergeForParser(p, s, &clone)
@@ -9701,4 +9851,13 @@ func (p *Parser) fieldIDScratchFor(childCount int) []FieldID {
 		clear(p.fieldIDScratch)
 	}
 	return p.fieldIDScratch
+}
+
+// hasPendingReductionContinuations reports whether a completed reduction must
+// return to the outer dispatcher before taking another action on its primary
+// stack for an artifact that certifies the new publication order. Terminal
+// frontier outputs already consumed the token; an owning frontier walk may
+// finish its bounded cycle checks before publishing them.
+func (p *Parser) hasPendingReductionContinuations() bool {
+	return p != nil && p.language != nil && p.language.legacyReductionContinuationsCertified && (len(p.pendingForkStacks) != 0 || len(p.pendingFrontierForkStacks) != 0)
 }

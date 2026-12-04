@@ -3,6 +3,7 @@ package gotreesitter
 import (
 	"errors"
 	"fmt"
+	"github.com/odvcencio/gotreesitter/internal/ccore/certified"
 	"time"
 	"unsafe"
 
@@ -113,7 +114,9 @@ func (p *Parser) normalizeReturnedIncrementalTree(tree, oldTree *Tree, source []
 	}
 	if !tree.resultCompatibilityApplied {
 		ranges := p.incrementalResultCompatibilityRanges(tree)
-		if reason := p.normalizeReturnedTree(rawRootOrNil(tree), source, ranges); parseStopReasonIsTerminal(reason) {
+		reason := p.normalizeReturnedTree(rawRootOrNil(tree), source, ranges)
+		tree.restoreOmittedRootError()
+		if parseStopReasonIsTerminal(reason) {
 			tree.setParseStopReason(reason)
 			return
 		}
@@ -154,7 +157,9 @@ func (p *Parser) normalizeReturnedTreeForParse(tree *Tree, source []byte) {
 	// Other language normalizers are not safe to repeat on every erroring root.
 	if !tree.resultCompatibilityApplied ||
 		(p.language != nil && p.language.Name == "cobol" && rawRootStillHasError(tree)) {
-		if reason := p.normalizeReturnedTree(rawRootOrNil(tree), source, nil); parseStopReasonIsTerminal(reason) {
+		reason := p.normalizeReturnedTree(rawRootOrNil(tree), source, nil)
+		tree.restoreOmittedRootError()
+		if parseStopReasonIsTerminal(reason) {
 			tree.setParseStopReason(reason)
 			return
 		}
@@ -419,6 +424,9 @@ func (p *Parser) tryTokenInvariantReuseForDisabledOldTree(source []byte, oldTree
 }
 
 func (p *Parser) disabledOldTreeTokenInvariantLeafAllowed(source []byte, oldTree *Tree) bool {
+	if st := oldTree.ccoreStateOf(); st != nil && st.viewOrigin {
+		return false
+	}
 	root, edit, ok := p.tokenInvariantLeafEditCandidate(source, oldTree)
 	if !ok {
 		return false
@@ -925,6 +933,73 @@ func parseWithSnippetParserInheriting(lang *Language, source []byte, parent *Par
 	return tree, err
 }
 
+// parseSnippetRootWithOffset parses source[start:end] with a snippet parser
+// that inherits parent's limits. It returns a new copy of the snippet root,
+// shifted to start. The copy owns its own small arena, so the caller may keep,
+// clone or change its nodes.
+//
+// Result normalization runs on every pass of the parent's retry ladder, and
+// each pass would parse the same snippet again through the snippet parser's
+// own retry ladder. Inside one parent parse operation, the snippet result
+// depends only on the language and the snippet bytes. The parent therefore
+// keeps a zero-offset copy of each finished snippet root until the operation
+// ends. Later calls clone that copy instead of parsing again. A stopped
+// snippet parse, or a parent that has stopped, bypasses the memo. The memo
+// holds at most len(source) snippet bytes, so it retains no more than about
+// one compact copy of the input.
+func parseSnippetRootWithOffset(lang *Language, source []byte, start, end uint32, parent *Parser) (*Node, bool) {
+	if lang == nil || end <= start || int(end) > len(source) {
+		return nil, false
+	}
+	snippet := source[start:end]
+	startPoint := advancePointByBytes(Point{}, source[:start])
+	memoActive := parent != nil && parent.cNodeMemoOperationDepth > 0 &&
+		!parseStopReasonIsActive(parent.activeParseStopReason())
+	if memoActive {
+		if cold := parent.forestDeclineMemo; cold != nil && cold.snippetRootMemoLang == lang {
+			if root := cold.snippetRootMemo[string(snippet)]; root != nil {
+				return cloneTreeNodesWithOffset(root, start, startPoint), true
+			}
+		}
+	}
+	tree, err := parseWithSnippetParserInheriting(lang, snippet, parent)
+	if tree == nil {
+		return nil, false
+	}
+	defer tree.Release()
+	root := tree.RootNode()
+	if err != nil || root == nil {
+		return nil, false
+	}
+	if memoActive && !parseStopReasonIsActive(tree.rawParseStopReason()) &&
+		!parseStopReasonIsActive(parent.activeParseStopReason()) {
+		cold := parent.ensureParserColdState()
+		if cold.snippetRootMemoLang == nil {
+			cold.snippetRootMemoLang = lang
+		}
+		if cold.snippetRootMemoLang == lang && cold.snippetRootMemoBytes+len(snippet) <= len(source) {
+			if cold.snippetRootMemo == nil {
+				cold.snippetRootMemo = make(map[string]*Node)
+			}
+			cold.snippetRootMemo[string(snippet)] = cloneTreeNodesWithOffset(root, 0, Point{})
+			cold.snippetRootMemoBytes += len(snippet)
+		}
+	}
+	return cloneTreeNodesWithOffset(root, start, startPoint), true
+}
+
+// clearSnippetRootMemo drops the snippet roots that parseSnippetRootWithOffset
+// kept for the parse operation that just ended.
+func (p *Parser) clearSnippetRootMemo() {
+	if p == nil || p.forestDeclineMemo == nil {
+		return
+	}
+	cold := p.forestDeclineMemo
+	clear(cold.snippetRootMemo)
+	cold.snippetRootMemoLang = nil
+	cold.snippetRootMemoBytes = 0
+}
+
 type closeableTokenSource interface {
 	Close()
 }
@@ -937,7 +1012,14 @@ func manageTokenSourceLifetime(ts TokenSource) func() {
 	return closer.Close
 }
 
-func (p *Parser) parseWithTokenSource(source []byte, ts TokenSource, reparseFactory TokenSourceFactory) (*Tree, error) {
+// parseWithTokenSource stamps the retry stop signal of the operation on its result.
+func (p *Parser) parseWithTokenSource(source []byte, ts TokenSource, reparseFactory TokenSourceFactory) (tree *Tree, err error) {
+	p.retryCutBegin()
+	defer func() { p.retryCutEnd(tree) }()
+	return p.parseWithTokenSourceRun(source, ts, reparseFactory)
+}
+
+func (p *Parser) parseWithTokenSourceRun(source []byte, ts TokenSource, reparseFactory TokenSourceFactory) (*Tree, error) {
 	if err := p.checkLanguageCompatible(); err != nil {
 		return nil, err
 	}
@@ -975,10 +1057,13 @@ func (p *Parser) parseWithTokenSource(source []byte, ts TokenSource, reparseFact
 	initialMaxStacks := fullParseInitialMaxStacks(p.language, p.maxConflictWidth, source)
 	workCountSetNextParseAttempt("initial_full", "fresh_token_source_full_parse")
 	tree := p.parseInternal(source, p.wrapIncludedRanges(ts), nil, nil, arenaClassFull, nil, initialMaxStacks, 0, 0, deterministicExternalConflicts)
-	if !p.recoveryInitialOnly && tree != nil && tree.rawParseEligibleForFreshRetryLadder() && !parseStopReasonIsActive(p.activeParseStopReason()) {
-		tree = p.retryFullParseWithTokenSource(source, ts, initialMaxStacks, deterministicExternalConflicts, tree)
-		if tree != nil && !tree.rawParseStoppedEarly() && !parseStopReasonIsActive(p.activeParseStopReason()) && shouldRepeatExternalScannerFullParse(p.language, tree) {
-			tree = p.retryFullParseWithTokenSource(source, ts, initialMaxStacks, deterministicExternalConflicts, tree)
+	if observe := p.retryPassObserverFunc(); observe != nil {
+		observe(p, "first_pass")
+	}
+	if !p.recoveryInitialOnly && tree != nil && tree.rawParseEligibleForFreshRetryLadder() {
+		tree = p.freshRetryLadderStep(source, ts, initialMaxStacks, deterministicExternalConflicts, tree)
+		if tree != nil && !tree.rawParseStoppedEarly() && shouldRepeatExternalScannerFullParse(p.language, tree) {
+			tree = p.freshRetryLadderStep(source, ts, initialMaxStacks, deterministicExternalConflicts, tree)
 		}
 	}
 	p.normalizeReturnedTreeForParse(tree, source)
@@ -988,7 +1073,14 @@ func (p *Parser) parseWithTokenSource(source []byte, ts TokenSource, reparseFact
 	return tree, nil
 }
 
-func (p *Parser) parseIncrementalWithTokenSource(source []byte, oldTree *Tree, ts TokenSource, reparseFactory TokenSourceFactory) (*Tree, error) {
+// parseIncrementalWithTokenSource stamps the retry stop signal of the operation on its result.
+func (p *Parser) parseIncrementalWithTokenSource(source []byte, oldTree *Tree, ts TokenSource, reparseFactory TokenSourceFactory) (tree *Tree, err error) {
+	p.retryCutBegin()
+	defer func() { p.retryCutEnd(tree) }()
+	return p.parseIncrementalWithTokenSourceRun(source, oldTree, ts, reparseFactory)
+}
+
+func (p *Parser) parseIncrementalWithTokenSourceRun(source []byte, oldTree *Tree, ts TokenSource, reparseFactory TokenSourceFactory) (*Tree, error) {
 	if err := p.checkLanguageCompatible(); err != nil {
 		return nil, err
 	}
@@ -999,7 +1091,7 @@ func (p *Parser) parseIncrementalWithTokenSource(source []byte, oldTree *Tree, t
 	defer p.endParseOperationBudget(operationBudget)
 	releaseTS := manageTokenSourceLifetime(ts)
 	defer releaseTS()
-	if canReuseUnchangedTree(source, oldTree, p.language, p.included) {
+	if canReuseUnchangedTree(source, oldTree, p.language, p.included) && (p.ccoreNeverServes() || !certified.EverActive() || p.ccoreUnchangedTreeAllowed(oldTree, false)) {
 		return oldTree.retainUnchangedIncrementalResult(), nil
 	}
 	if reparseFactory == nil {
@@ -1166,6 +1258,13 @@ func (p *Parser) Logger() ParserLogger {
 // behavior on timeout: they return a tree and nil error, with
 // tree.ParseStopReason() == ParseStopTimeout and tree.ParseStoppedEarly() true.
 // Use ParseStrict or another strict parse method to treat early stops as errors.
+//
+// The timeout also covers the error-recovery retry passes that follow the first
+// pass. If it expires during that work, the parse returns the best tree found
+// so far with the stop reason of the pass that produced it (usually
+// ParseStopAccepted), and that tree can differ from the tree of a parse without
+// a timeout. Check tree.RetryStopReason(): it is ParseStopTimeout when the
+// timeout kept the parser from finishing its retry and fallback work.
 func (p *Parser) SetTimeoutMicros(timeoutMicros uint64) {
 	if p == nil {
 		return
@@ -1458,7 +1557,14 @@ func (p *Parser) Parse(source []byte) (*Tree, error) {
 }
 
 // parse runs Parse after the engine seam.
-func (p *Parser) parse(source []byte) (*Tree, error) {
+// parse stamps the retry stop signal of the operation on its result.
+func (p *Parser) parse(source []byte) (tree *Tree, err error) {
+	p.retryCutBegin()
+	defer func() { p.retryCutEnd(tree) }()
+	return p.parseRun(source)
+}
+
+func (p *Parser) parseRun(source []byte) (*Tree, error) {
 	if err := p.checkLanguageCompatible(); err != nil {
 		return nil, err
 	}
@@ -1471,6 +1577,14 @@ func (p *Parser) parse(source []byte) (*Tree, error) {
 	// accounting.
 	endSharedParseBudget := p.enterParseBudget()
 	defer endSharedParseBudget()
+	// A request the core admits is served by the core before any shortcut of the
+	// present engine (the HTTP comment run below is one) can answer it. With no
+	// certificate nothing changes: ccoreFirstFresh returns at once.
+	if !ccoreUnset() {
+		if tree, ok := p.ccoreFirstFresh(source); ok {
+			return tree, nil
+		}
+	}
 	if tree, ok := p.parseHTTPCommentRun(source); ok {
 		return tree, nil
 	}
@@ -1542,6 +1656,9 @@ func (p *Parser) parse(source []byte) (*Tree, error) {
 	}
 	workCountSetNextParseAttempt("initial_full", "fresh_dfa_full_parse")
 	tree := p.parseInternal(source, p.wrapIncludedRanges(ts), nil, nil, arenaClassFull, nil, initialMaxStacks, 0, 0, deterministicExternalConflicts)
+	if observe := p.retryPassObserverFunc(); observe != nil {
+		observe(p, "first_pass")
+	}
 	if progress.enabled {
 		progress.emit(time.Now(), "parse_internal_end", 0, 0, Token{}, false, nil, 0, 0, 0, false, 0, 0, "")
 	}
@@ -1549,10 +1666,10 @@ func (p *Parser) parse(source []byte) (*Tree, error) {
 		if progress.enabled {
 			progress.emit(time.Now(), "retry_begin", 0, 0, Token{}, false, nil, 0, 0, 0, false, 0, 0, "")
 		}
-		if !p.recoveryInitialOnly && tree != nil && tree.rawParseEligibleForFreshRetryLadder() && !parseStopReasonIsActive(p.activeParseStopReason()) {
-			tree = p.retryFullParseWithDFA(source, initialMaxStacks, deterministicExternalConflicts, tree)
-			if tree != nil && !tree.rawParseStoppedEarly() && !parseStopReasonIsActive(p.activeParseStopReason()) && shouldRepeatExternalScannerFullParse(p.language, tree) {
-				tree = p.retryFullParseWithDFA(source, initialMaxStacks, deterministicExternalConflicts, tree)
+		if !p.recoveryInitialOnly && tree != nil && tree.rawParseEligibleForFreshRetryLadder() {
+			tree = p.freshRetryLadderStep(source, nil, initialMaxStacks, deterministicExternalConflicts, tree)
+			if tree != nil && !tree.rawParseStoppedEarly() && shouldRepeatExternalScannerFullParse(p.language, tree) {
+				tree = p.freshRetryLadderStep(source, nil, initialMaxStacks, deterministicExternalConflicts, tree)
 			}
 		}
 		if progress.enabled {
@@ -1662,6 +1779,8 @@ func (p *Parser) resolveCRecoverySwallowedError(source []byte, tree *Tree) *Tree
 	// This reparse is a production-only correctness oracle (the resync engine
 	// with C-recovery disabled): keep it off the compact candidate route.
 	defer p.suppressAdmissionCandidateRoute()()
+	// The fallback is a nested parse of the same operation: it does not reset
+	// the signal, and its retry passes add to it.
 	fallback, err := p.parse(source)
 	if err != nil || fallback == nil {
 		return tree
@@ -1671,7 +1790,15 @@ func (p *Parser) resolveCRecoverySwallowedError(source []byte, tree *Tree) *Tree
 	// resync fallback is running. Adopting a truncated fallback tree with
 	// err == nil would be worse than the swallowed-error bug this safety net
 	// exists to fix, so reject it outright and keep the original result.
-	if fallback.rawParseStoppedEarly() || parseStopReasonIsActive(p.activeParseStopReason()) {
+	if reason := p.activeParseStopReason(); fallback.rawParseStoppedEarly() || parseStopReasonIsActive(reason) {
+		// Record the fallback's own timeout or cancellation when it has one.
+		// Otherwise record the shared stop only when the fallback was not
+		// already rejected for an independent reason (for example a node limit).
+		if own := fallback.rawParseStopReason(); parseStopReasonIsActive(own) {
+			p.noteRetryCut(own)
+		} else if !fallback.rawParseStoppedEarly() {
+			p.noteRetryCut(reason)
+		}
 		fallback.Release()
 		return tree
 	}
@@ -2015,7 +2142,7 @@ func (p *Parser) ParseIncremental(source []byte, oldTree *Tree) (*Tree, error) {
 	if err := p.checkLanguageCompatible(); err != nil {
 		return nil, err
 	}
-	if canReuseUnchangedTree(source, oldTree, p.language, p.included) {
+	if canReuseUnchangedTree(source, oldTree, p.language, p.included) && (p.ccoreNeverServes() || !certified.EverActive() || p.ccoreUnchangedTreeAllowed(oldTree, true)) {
 		return oldTree.retainUnchangedIncrementalResult(), nil
 	}
 	return sched.Parse(p.schedCall(sched.Incremental, oldTree), func(sched.Request) (*Tree, error) {
@@ -2028,7 +2155,7 @@ func (p *Parser) parseIncremental(source []byte, oldTree *Tree) (*Tree, error) {
 	if err := p.checkLanguageCompatible(); err != nil {
 		return nil, err
 	}
-	if canReuseUnchangedTree(source, oldTree, p.language, p.included) {
+	if canReuseUnchangedTree(source, oldTree, p.language, p.included) && (p.ccoreNeverServes() || !certified.EverActive() || p.ccoreUnchangedTreeAllowed(oldTree, true)) {
 		return oldTree.retainUnchangedIncrementalResult(), nil
 	}
 	return p.parseIncrementalChangedSource(source, oldTree)
@@ -2049,7 +2176,27 @@ func (p *Parser) incrementalAppendRequiresFreshParse(oldTree *Tree) bool {
 
 // parseIncrementalChangedSource runs the part of ParseIncremental that
 // parses: the source differs from oldTree's source.
-func (p *Parser) parseIncrementalChangedSource(source []byte, oldTree *Tree) (*Tree, error) {
+// parseIncrementalChangedSource stamps the retry stop signal of the operation on its result.
+func (p *Parser) parseIncrementalChangedSource(source []byte, oldTree *Tree) (tree *Tree, err error) {
+	p.retryCutBegin()
+	defer func() { p.retryCutEnd(tree) }()
+	return p.parseIncrementalChangedSourceRun(source, oldTree)
+}
+
+func (p *Parser) parseIncrementalChangedSourceRun(source []byte, oldTree *Tree) (*Tree, error) {
+	if !ccoreUnset() && p.ccoreEligible(true) { // Eligible reparses use the core when admitted.
+		if oldTree == nil {
+			return p.parse(source)
+		}
+		endBudget := p.enterParseBudget() // one budget scope for the attempt and the fallback
+		defer endBudget()
+		if tree, ok := p.ccoreReparse(source, oldTree); ok {
+			return tree, nil
+		}
+		cold := p.ensureParserColdState()
+		cold.ccoreRouteSuppressed++
+		defer func() { cold.ccoreRouteSuppressed-- }()
+	}
 	if oldTree != nil && len(oldTree.edits) == 1 &&
 		oldTree.edits[0].StartByte == uint32(len(oldTree.source)) &&
 		p.incrementalAppendRequiresFreshParse(oldTree) {
@@ -2385,7 +2532,7 @@ func (p *Parser) ParseIncrementalProfiled(source []byte, oldTree *Tree) (*Tree, 
 	if err := p.checkLanguageCompatible(); err != nil {
 		return nil, IncrementalParseProfile{}, err
 	}
-	if canReuseUnchangedTree(source, oldTree, p.language, p.included) {
+	if canReuseUnchangedTree(source, oldTree, p.language, p.included) && (p.ccoreNeverServes() || !certified.EverActive() || p.ccoreUnchangedTreeAllowed(oldTree, true)) {
 		return oldTree.retainUnchangedIncrementalResult(), IncrementalParseProfile{}, nil
 	}
 	result, err := sched.Parse(p.schedCall(sched.Incremental|sched.Profiling, oldTree), func(sched.Request) (profiledParseResult, error) {
@@ -2406,7 +2553,7 @@ func (p *Parser) parseIncrementalProfiled(source []byte, oldTree *Tree) (*Tree, 
 	if err := p.checkLanguageCompatible(); err != nil {
 		return nil, IncrementalParseProfile{}, err
 	}
-	if canReuseUnchangedTree(source, oldTree, p.language, p.included) {
+	if canReuseUnchangedTree(source, oldTree, p.language, p.included) && (p.ccoreNeverServes() || !certified.EverActive() || p.ccoreUnchangedTreeAllowed(oldTree, true)) {
 		return oldTree.retainUnchangedIncrementalResult(), IncrementalParseProfile{}, nil
 	}
 	return p.parseIncrementalProfiledChangedSource(source, oldTree)
@@ -2415,7 +2562,44 @@ func (p *Parser) parseIncrementalProfiled(source []byte, oldTree *Tree) (*Tree, 
 // parseIncrementalProfiledChangedSource runs the part of
 // ParseIncrementalProfiled that parses: the source differs from oldTree's
 // source.
-func (p *Parser) parseIncrementalProfiledChangedSource(source []byte, oldTree *Tree) (*Tree, IncrementalParseProfile, error) {
+// parseIncrementalProfiledChangedSource stamps the retry stop signal of the operation on its result.
+func (p *Parser) parseIncrementalProfiledChangedSource(source []byte, oldTree *Tree) (tree *Tree, profile IncrementalParseProfile, err error) {
+	p.retryCutBegin()
+	defer func() { p.retryCutEnd(tree) }()
+	return p.parseIncrementalProfiledChangedSourceRun(source, oldTree)
+}
+
+func (p *Parser) parseIncrementalProfiledChangedSourceRun(source []byte, oldTree *Tree) (*Tree, IncrementalParseProfile, error) {
+	if !ccoreUnset() && p.ccoreEligible(true) { // as in parseIncrementalChangedSource
+		if oldTree == nil {
+			started := time.Now()
+			tree, err := p.parse(source)
+			timing := freshParseFallbackTiming(started, tree, "nil_old_tree")
+			return tree, timing.toProfile(), err
+		}
+		endBudget := p.enterParseBudget()
+		defer endBudget()
+		started := time.Now()
+		if tree, ok := p.ccoreReparse(source, oldTree); ok {
+			if st := tree.ccoreStateOf(); st != nil && st.incremental {
+				timing := incrementalParseTimingFromRuntime(*tree.rawParseRuntime())
+				timing.totalNanos = time.Since(started).Nanoseconds()
+				timing.oldTreeReuseRoute = true
+				timing.reusedSubtrees = uint64(st.reusedNodes)
+				timing.reusedBytes = st.reusedBytes
+				return tree, timing.toProfile(), nil
+			}
+			reason := "ccore_fresh"
+			if oldTree.language == p.language && len(oldTree.edits) == 0 && len(oldTree.source) != len(source) {
+				reason = incrementalMissingEditForLengthChangeReason
+			}
+			timing := freshParseFallbackTiming(started, tree, reason)
+			return tree, timing.toProfile(), nil
+		}
+		cold := p.ensureParserColdState()
+		cold.ccoreRouteSuppressed++
+		defer func() { cold.ccoreRouteSuppressed-- }()
+	}
 	if oldTree != nil && len(oldTree.edits) == 1 &&
 		oldTree.edits[0].StartByte == uint32(len(oldTree.source)) &&
 		p.incrementalAppendRequiresFreshParse(oldTree) {
@@ -2570,13 +2754,20 @@ func (p *Parser) parseIncrementalWithTokenSourceProfiled(source []byte, oldTree 
 	defer p.endParseOperationBudget(operationBudget)
 	releaseTS := manageTokenSourceLifetime(ts)
 	defer releaseTS()
-	if canReuseUnchangedTree(source, oldTree, p.language, p.included) {
+	if canReuseUnchangedTree(source, oldTree, p.language, p.included) && (p.ccoreNeverServes() || !certified.EverActive() || p.ccoreUnchangedTreeAllowed(oldTree, false)) {
 		return oldTree.retainUnchangedIncrementalResult(), IncrementalParseProfile{}, nil
 	}
 	return p.parseIncrementalWithTokenSourceChangedProfiled(source, oldTree, ts)
 }
 
-func (p *Parser) parseIncrementalWithTokenSourceChangedProfiled(source []byte, oldTree *Tree, ts TokenSource) (*Tree, IncrementalParseProfile, error) {
+// parseIncrementalWithTokenSourceChangedProfiled stamps the retry stop signal of the operation on its result.
+func (p *Parser) parseIncrementalWithTokenSourceChangedProfiled(source []byte, oldTree *Tree, ts TokenSource) (tree *Tree, profile IncrementalParseProfile, err error) {
+	p.retryCutBegin()
+	defer func() { p.retryCutEnd(tree) }()
+	return p.parseIncrementalWithTokenSourceChangedProfiledRun(source, oldTree, ts)
+}
+
+func (p *Parser) parseIncrementalWithTokenSourceChangedProfiledRun(source []byte, oldTree *Tree, ts TokenSource) (*Tree, IncrementalParseProfile, error) {
 	endParseBudget := p.enterParseBudget()
 	defer endParseBudget()
 	p.fullParseRetryPassesTaken = 0

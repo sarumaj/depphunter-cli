@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -45,10 +47,16 @@ import (
 // automatically (with production fallback). Set GOT_GLR_FOREST=0 to disable
 // globally; tests/benchmarks toggle via SetGLRForestEnabled. Languages that
 // want neither always use production regardless of this switch.
-var glrForestEnabled = os.Getenv("GOT_GLR_FOREST") != "0"
+//
+// The switch is atomic because parses read it while tests and benchmarks
+// toggle it.
+var glrForestEnabled atomic.Bool
+
+func init() { glrForestEnabled.Store(os.Getenv("GOT_GLR_FOREST") != "0") }
 
 // SetGLRForestEnabled toggles the GSS-forest path at runtime (tests/benchmarks).
-func SetGLRForestEnabled(on bool) { glrForestEnabled = on }
+// It is safe to call while parses run.
+func SetGLRForestEnabled(on bool) { glrForestEnabled.Store(on) }
 
 // nodeCachedHeight returns the subtree height (root = 1), memoized on the node
 // (n.subtreeHeight, 0 = uncomputed). Nodes are immutable after build and arena
@@ -99,10 +107,12 @@ func forestDedupTieReplace(entry, existing stackEntry) bool {
 // in its states and advances past the token), instead of declining. The aim is to
 // reproduce the production parser's error tree fast; until it is byte-verified
 // against production it must stay OFF in any default path.
-var glrForestRecover = os.Getenv("GOT_GLR_FOREST_RECOVER") == "1"
+var glrForestRecover atomic.Bool
+
+func init() { glrForestRecover.Store(os.Getenv("GOT_GLR_FOREST_RECOVER") == "1") }
 
 // SetGLRForestRecover toggles experimental forest error recovery (tests).
-func SetGLRForestRecover(on bool) { glrForestRecover = on }
+func SetGLRForestRecover(on bool) { glrForestRecover.Store(on) }
 
 // languageWantsForestRecover reports whether a forest-dispatched language enables
 // the recover-action error_cost recovery path by default (so error-bearing files
@@ -228,7 +238,7 @@ func (p *Parser) forestDeclineMemoMode() uint8 {
 		return 0
 	}
 	var mode uint8
-	if glrForestRecover {
+	if glrForestRecover.Load() {
 		mode |= forestDeclineModeRecoverEnabled
 	}
 	if languageWantsForestRecover(p.language.Name) {
@@ -404,7 +414,8 @@ func (p *Parser) parseForestExperimental(source []byte, cleanOnly bool) (*Tree, 
 	// a diagnostic success or decline that is guaranteed to disable reuse.
 	captureExternalCheckpoints := incrementalReuseProven && languageUsesExternalScannerCheckpoints(p.language)
 	var lexicalReadSpan uint32
-	root, ok := p.parseForestWithMode(arena, source, captureExternalCheckpoints, parseMemoryBudgetForParser(p, len(source)), &lexicalReadSpan, cleanOnly)
+	var omittedErrorExtra bool
+	root, ok := p.parseForestWithMode(arena, source, captureExternalCheckpoints, parseMemoryBudgetForParser(p, len(source)), &lexicalReadSpan, cleanOnly, &omittedErrorExtra)
 	if !ok || root == nil {
 		arena.Release()
 		return nil, false
@@ -414,8 +425,11 @@ func (p *Parser) parseForestExperimental(source []byte, cleanOnly bool) (*Tree, 
 		arena.Release()
 		return nil, false
 	}
-	p.finalizeForestRoot(root, source)
-	tree := newTreeWithArenas(root, source, p.language, arena, nil)
+	if !p.finalizeExperimentalForestRoot(root, source, cleanOnly, omittedErrorExtra) {
+		arena.Release()
+		return nil, false
+	}
+	tree := newForestResultTree(root, source, p.language, arena, omittedErrorExtra)
 	tree.setParseRuntime(forestAcceptedRuntime(root, source))
 	// Diagnostic-only: mirrors the copyNormalizationStats call every other
 	// route makes (parser.go's parseInternal tail; tree.go's
@@ -460,14 +474,19 @@ func (p *Parser) maybeReplaceRecoveredTreeWithForest(source []byte, tree *Tree) 
 
 	candidate, ok := p.parseForestCleanRescue(source)
 	if !ok || candidate == nil {
+		// The rescue is optional work. A decline on timeout or cancellation
+		// records the cause that the forest observed (its decline reason).
+		p.noteRetryCut(ParseStopReason(p.forestDeclineReason))
 		return tree, false
 	}
 	p.normalizeReturnedTreeForParse(candidate, source)
 	candidateRoot := rawRootOrNil(candidate)
 	if candidate.rawParseStoppedEarly() || candidateRoot == nil || candidateRoot.StartByte() != 0 || candidateRoot.EndByte() != uint32(len(source)) || candidateRoot.HasErrorOrMissing() {
+		p.noteRetryCut(candidate.rawParseStopReason())
 		candidate.Release()
 		return tree, false
 	}
+	carryRetryStopReason(candidate, tree)
 	tree.Release()
 	return candidate, true
 }
@@ -701,7 +720,7 @@ func (p *Parser) tryForestFastPath(source []byte) *Tree {
 	// ForestCapTieStats reporting an earlier, unrelated parse's counts (see
 	// resetForestCapTieStats's doc comment).
 	p.resetForestCapTieStats()
-	if p.parseWorkLimits.configured() || !glrForestEnabled || !parserWantsForest(p) {
+	if p.parseWorkLimits.configured() || !glrForestEnabled.Load() || !parserWantsForest(p) {
 		return nil
 	}
 	if p.language != nil && len(p.language.NativeUnaryWrapperFlattening) != 0 {
@@ -735,7 +754,8 @@ func (p *Parser) tryForestFastPath(source []byte) *Tree {
 	operationBudget := parseMemoryBudgetForParser(p, len(source))
 	forestBudget := automaticForestMemoryBudget(p, operationBudget)
 	var lexicalReadSpan uint32
-	root, ok := p.parseForest(arena, source, captureExternalCheckpoints, forestBudget, &lexicalReadSpan)
+	var omittedErrorExtra bool
+	root, ok := p.parseForestWithMode(arena, source, captureExternalCheckpoints, forestBudget, &lexicalReadSpan, false, &omittedErrorExtra)
 	if progress.enabled {
 		progress.endDetail(time.Now(), "forest_parse_call_end", 0, 0, Token{}, false, nil, 0, 0, 0, true, 0, 0, fmt.Sprintf("ok=%t root_present=%t decline_reason=%s", ok, root != nil, p.forestDeclineReason))
 	}
@@ -797,11 +817,11 @@ func (p *Parser) tryForestFastPath(source []byte) *Tree {
 	if progress.enabled {
 		progress.beginDetail(time.Now(), "forest_finalize_begin", "forest_finalize_end", 0, 0, Token{}, false, nil, 0, 0, 0, true, 0, 0, fmt.Sprintf("root_end=%d", root.EndByte()))
 	}
-	p.finalizeForestRoot(root, source)
+	p.finalizeForestRoot(root, source, omittedErrorExtra)
 	if progress.enabled {
 		progress.endDetail(time.Now(), "forest_finalize_end", 0, 0, Token{}, false, nil, 0, 0, 0, true, 0, 0, fmt.Sprintf("root_end=%d", root.EndByte()))
 	}
-	tree := newTreeWithArenas(root, source, p.language, arena, nil)
+	tree := newForestResultTree(root, source, p.language, arena, omittedErrorExtra)
 	tree.setParseRuntime(forestAcceptedRuntime(root, source))
 	tree.forestFastPath = true
 	if !incrementalReuseProven {
@@ -811,6 +831,7 @@ func (p *Parser) tryForestFastPath(source []byte) *Tree {
 		progress.beginDetail(time.Now(), "forest_normalize_begin", "forest_normalize_end", 0, 0, Token{}, false, nil, 0, 0, 0, true, 0, 0, "")
 	}
 	p.normalizeReturnedTreeForParse(tree, source)
+	tree.restoreOmittedRootError()
 	tree.captureTokenInvariantReadSpanValue(lexicalReadSpan)
 	tree.prepareLegacyReuseDependencies()
 	if arena.legacyReuseReads.CertifiedForestAttributes() && !root.HasError() {
@@ -833,14 +854,37 @@ func (p *Parser) tryForestFastPath(source []byte) *Tree {
 	return tree
 }
 
+// newForestResultTree retains provenance for errors omitted from its children.
+func newForestResultTree(root *Node, source []byte, lang *Language, arena *nodeArena, omittedErrorExtra bool) *Tree {
+	tree := newTreeWithArenas(root, source, lang, arena, nil)
+	tree.omittedRootError = omittedErrorExtra
+	tree.restoreOmittedRootError()
+	return tree
+}
+
 func forestRootMustDecline(root *Node) bool {
 	return root != nil && root.IsError()
 }
 
-func (p *Parser) finalizeForestRoot(root *Node, source []byte) {
+// A clean rescue must not publish a root whose error-bearing extra was omitted.
+// Later compatibility normalization may rebuild the root from visible children
+// and clear its error flag, making the rescue appear clean.
+func (p *Parser) finalizeExperimentalForestRoot(root *Node, source []byte, cleanOnly, omittedErrorExtra bool) bool {
+	if cleanOnly && omittedErrorExtra {
+		p.recordForestDecline(forestDeclineRootHasError, Token{StartByte: root.EndByte()}, nil)
+		return false
+	}
+	p.finalizeForestRoot(root, source, omittedErrorExtra)
+	return true
+}
+
+func (p *Parser) finalizeForestRoot(root *Node, source []byte, omittedErrorExtra bool) {
 	// The forest fast path builds every node fresh (no subtree reuse), so
 	// range-limited normalization does not apply; pass nil to keep the full walk.
-	p.finalizeResultRoot(root, source, nil, false, false, nil)
+	p.finalizeResultRootWithForestError(root, source, nil, false, false, nil, omittedErrorExtra)
+	if omittedErrorExtra {
+		root.setHasError(true)
+	}
 	extendRootToAcceptedCleanTail(root, source, uint32(len(source)), nil, p.lineContinuationEscapeByte())
 }
 
@@ -2398,9 +2442,10 @@ func forestPreserveRootVisibleContainerAlternatives(p *Parser, arena *nodeArena,
 	}
 	childCount := resultChildCount(root)
 	out := make([]*Node, 0, childCount)
+	ordered := forestOrderedRootChildren(root)
 	changed := false
 	for i := 0; i < childCount; {
-		if candidate, end, ok := forestRootVisibleContainerAlternativeForSlice(p, arena, root, alternatives, i); ok {
+		if candidate, end, ok := forestRootVisibleContainerAlternativeForSlice(p, arena, root, alternatives, i, ordered); ok {
 			out = append(out, candidate)
 			i = end
 			changed = true
@@ -2421,7 +2466,36 @@ func forestPreserveRootVisibleContainerAlternatives(p *Parser, arena *nodeArena,
 	return true
 }
 
-func forestRootVisibleContainerAlternativeForSlice(p *Parser, arena *nodeArena, root *Node, alternatives *forestAlternativeIndex, start int) (*Node, int, bool) {
+// forestOrderedRootChildren borrows only dense children. The root's child list
+// is replaced after all alternatives have been considered. Inspecting compact
+// or view-backed children here could materialize slots before the normal walk.
+func forestOrderedRootChildren(root *Node) []*Node {
+	if root.childIndex <= finalChildSidecarIndexBase {
+		return nil
+	}
+	var previous uint32
+	for _, child := range root.children {
+		if child == nil || child.endByte < previous {
+			return nil
+		}
+		previous = child.endByte
+	}
+	return root.children
+}
+
+// forestRootEndWindow returns the physical child indexes that may match endByte.
+// Without a proven ordering it preserves the complete original scan interval.
+func forestRootEndWindow(ordered []*Node, start, count int, endByte uint32) (int, int) {
+	if ordered == nil {
+		return start, count
+	}
+	tail := ordered[start:]
+	lo := sort.Search(len(tail), func(i int) bool { return tail[i].endByte >= endByte })
+	hi := lo + sort.Search(len(tail)-lo, func(i int) bool { return tail[lo+i].endByte > endByte })
+	return start + lo, start + hi
+}
+
+func forestRootVisibleContainerAlternativeForSlice(p *Parser, arena *nodeArena, root *Node, alternatives *forestAlternativeIndex, start int, ordered []*Node) (*Node, int, bool) {
 	first := resultChildAt(root, start)
 	if first == nil {
 		return nil, 0, false
@@ -2433,7 +2507,8 @@ func forestRootVisibleContainerAlternativeForSlice(p *Parser, arena *nodeArena, 
 		if !forestVisibleNamedStructuralContainer(p, candidate) || candidate.isExtra() || candidate.isMissing() {
 			continue
 		}
-		for end := childCount; end > start; end-- {
+		lo, hi := forestRootEndWindow(ordered, start, childCount, candidate.endByte)
+		for end := hi; end > lo; end-- {
 			last := resultChildAt(root, end-1)
 			if last == nil || last.endByte != candidate.endByte {
 				continue
@@ -3316,10 +3391,13 @@ func (s *gssForestNodeSlab) retainedBytes() int {
 // GOT_GLR_FOREST flag dispatches into; parity-iteration (extras, recovery,
 // external scanners, full GLR-lexing) is layered on this core.
 func (p *Parser) parseForest(arena *nodeArena, source []byte, captureExternalCheckpoints bool, memoryBudget int64, lexicalReadSpan *uint32) (*Node, bool) {
-	return p.parseForestWithMode(arena, source, captureExternalCheckpoints, memoryBudget, lexicalReadSpan, false)
+	return p.parseForestWithMode(arena, source, captureExternalCheckpoints, memoryBudget, lexicalReadSpan, false, nil)
 }
 
-func (p *Parser) parseForestWithMode(arena *nodeArena, source []byte, captureExternalCheckpoints bool, memoryBudget int64, lexicalReadSpan *uint32, cleanOnly bool) (*Node, bool) {
+func (p *Parser) parseForestWithMode(arena *nodeArena, source []byte, captureExternalCheckpoints bool, memoryBudget int64, lexicalReadSpan *uint32, cleanOnly bool, omittedErrorExtra *bool) (*Node, bool) {
+	if omittedErrorExtra != nil {
+		*omittedErrorExtra = false
+	}
 	if lexicalReadSpan != nil {
 		*lexicalReadSpan = 0
 	}
@@ -3422,7 +3500,7 @@ func (p *Parser) parseForestWithMode(arena *nodeArena, source []byte, captureExt
 	processEpoch := int32(0)
 	noLookaheadSteps := 0
 	recoverCount := 0
-	recoverActive := glrForestRecover || languageWantsForestRecover(lang.Name)
+	recoverActive := glrForestRecover.Load() || languageWantsForestRecover(lang.Name)
 	if progress.enabled {
 		progress.emit(time.Now(), "forest_setup_end", 0, 0, Token{}, false, nil, 0, 0, 0, true, 0, 0,
 			forestProgressExtra(frontier, work, nextFrontier, curIndex, nextIndex, processEpoch, recoverCount, reducer, nil, fmt.Sprintf("recover_active=%t", recoverActive)))
@@ -4028,7 +4106,11 @@ func (p *Parser) parseForestWithMode(arena *nodeArena, source []byte, captureExt
 			// below it on the accepted stack); fold them into the root the way the
 			// production result builder does, splitting by position.
 			if len(extras) > 0 {
-				attachResultRootExtraSplit(root, classifyResultRootExtras(extras, p.language), arena)
+				split := classifyResultRootExtras(extras, p.language)
+				if omittedErrorExtra != nil {
+					*omittedErrorExtra = split.hasErrorExtras()
+				}
+				attachResultRootExtraSplit(root, split, arena)
 			}
 			// The production root spans the whole input, including trailing
 			// trivia; the forest root stops at the last token. Extend to match

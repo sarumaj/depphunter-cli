@@ -1,11 +1,11 @@
-//go:build !gts_recovery_telemetry
-
 package gotreesitter
 
 // parserColdState shares the Parser's existing lazy sidecar slot between
 // uncommon features. It preserves the hot Parser layout for ordinary parses.
 type parserColdState struct {
 	forestDeclineMemoState
+	// retryPassObserver is a test seam; it is nil in production.
+	retryPassObserver               func(p *Parser, logicalRung string)
 	cNodeMemoRetainedCache          []cNodeMemoCacheEntry
 	pendingForkStackReserve         []glrStack
 	pendingFrontierForkStackReserve []glrStack
@@ -19,7 +19,14 @@ type parserColdState struct {
 	memoryBudgetBytes int64
 	// Hidden verification keeps routing but emits no public admission event.
 	admissionCountersSuppressed bool
+	// ccoreRouteSuppressed prevents a second core attempt within a reparse.
+	ccoreRouteSuppressed int
 	// Nonadvancing stateless markers require C recovery ordering and GSS paths.
 	crecoveryEmptyExternal bool
 	admissionConvergedWork [3]uint64
+	// snippetRootMemo maps snippet bytes to a zero-offset copy of the snippet
+	// root for the current parse operation (parseSnippetRootWithOffset).
+	snippetRootMemo      map[string]*Node
+	snippetRootMemoLang  *Language
+	snippetRootMemoBytes int
 }

@@ -210,7 +210,21 @@ func (b *resultRootBuild) tryBuildRealRootTree(nodes []*Node) *Tree {
 		return nil
 	}
 	realRoot = flattenInvisibleRootChildren(realRoot, b.arena, b.lang)
-	return b.finishTree(realRoot, b.shouldWireParentLinks, extendTrailing)
+	// Flattening a hidden child rebuilds the root's children and recomputes
+	// its error flag from them alone; the unfolded ERROR extras beside the
+	// root are not among them.
+	omittedErrorExtra := extraSplit.hasErrorExtras()
+	if omittedErrorExtra {
+		realRoot.setHasError(true)
+	}
+	tree := b.finishTree(realRoot, b.shouldWireParentLinks, extendTrailing)
+	if omittedErrorExtra && tree != nil {
+		// Preserve omitted-error provenance for deferred normalization and
+		// incremental retry, even when another child also carries an error.
+		tree.omittedRootError = true
+		tree.restoreOmittedRootError()
+	}
+	return tree
 }
 
 func (b *resultRootBuild) buildSyntheticRootTree(nodes []*Node) *Tree {
@@ -1233,16 +1247,9 @@ func (b *resultRootBuild) finishTree(root *Node, wireParentLinks, extendTrailing
 // grammars is a no-op on a childless root, so skipping the pass loses
 // nothing there. Of the 20 receipted grammars (corn, cpon, dhall, dot, dtd,
 // doxygen, ebnf, facility, fidl, graphql, jsdoc, json5, mermaid, nickel,
-// powershell, promql, regex, ron, textproto, vhdl), only four are
+// powershell, promql, regex, ron, textproto, vhdl), only two are
 // registered in runLanguageResultCompatibility's dispatch
 // (parser_result_compat.go), checked directly:
-//   - corn (normalizeCornCompatibility): normalizeCornExtraErrorLeafFlags
-//     no-ops on a childless root because its child loop has nothing to
-//     iterate (it also requires an "extra" leaf first, an independent,
-//     second reason); normalizeCornQuotedWholePathSeg requires a 3-child
-//     "path" node, which a childless root cannot be.
-//   - dtd (normalizeDTDCompatibility): only rewrites an "elementdecl" node
-//     with at least one child.
 //   - doxygen (normalizeDoxygenCompatibility ->
 //     normalizeDoxygenWholeBlockCommentError): its own guard explicitly
 //     returns when resultChildCount(root) == 0.
@@ -1253,18 +1260,15 @@ func (b *resultRootBuild) finishTree(root *Node, wireParentLinks, extendTrailing
 //     callback only ever matches a "path_command_name" or "enum_statement"
 //     node, neither of which a childless ERROR root can be or contain.
 //
-// corn and dtd's normalizers also return immediately on len(source) == 0,
-// which does not apply to the childless root case itself (a childless
-// published root can span a non-empty source, and "" is one of many
-// receipted inputs, not the only one) but is worth noting because "" is a
-// receipted input for 17 of the 20 grammars here.
+// The corn and dtd dispatcher arms were retired, so they no longer need this
+// check.
 //
 // c_sharp and earthfile are deliberately not receipted (see
 // CRecoverEOFBareRootReceipted's doc comment: c_sharp's route diverges from
 // C outright, earthfile's is mixed), so neither reaches this analysis;
 // c_sharp does have a registered normalizer (normalizeCSharpCompatibility),
 // but it is out of scope here because tryPublishCRecoverEOFRoot never
-// selects c_sharp's root for publication. The remaining 16 receipted
+// selects c_sharp's root for publication. The remaining 18 receipted
 // grammars have no registered
 // normalizer at all. This analysis covers only the childless subcase
 // tryPublishCRecoverEOFRoot publishes; a with-children recover_eof root is
@@ -1418,15 +1422,16 @@ func splitResultRootExtras(nodes []*Node, lang *Language) resultRootExtraSplit {
 }
 
 func (s resultRootExtraSplit) canFoldVisibleExtras() bool {
-	if len(s.visibleExtras) == 0 {
-		return false
-	}
+	return len(s.visibleExtras) > 0 && !s.hasErrorExtras()
+}
+
+func (s resultRootExtraSplit) hasErrorExtras() bool {
 	for _, extra := range s.allExtras {
 		if extra != nil && (extra.IsError() || extra.HasError()) {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func classifyResultRootExtras(extras []*Node, lang *Language) resultRootExtraSplit {
@@ -1449,6 +1454,13 @@ func attachResultRootExtraSplit(root *Node, split resultRootExtraSplit, arena *n
 	}
 	if split.canFoldVisibleExtras() {
 		foldResultRootExtras(root, split.visibleExtras, arena)
+	}
+	// Extras that carry an error are not folded, but their span still joins
+	// the root's. The root must then report that error, or a recovered
+	// parse (trailing-EOF recovery leaves its ERROR wrappers beside the root)
+	// publishes a clean tree over erroneous bytes.
+	if split.hasErrorExtras() {
+		root.setHasError(true)
 	}
 	extendResultRootRangeToExtras(root, split.allExtras)
 }
@@ -1522,6 +1534,10 @@ func extendResultRootRangeToExtras(root *Node, extras []*Node) {
 }
 
 func (p *Parser) finalizeResultRoot(root *Node, source []byte, linkScratch *[]*Node, wireParentLinks, extendTrailing bool, incrementalRanges []Range) (resultErrorSummary, bool) {
+	return p.finalizeResultRootWithForestError(root, source, linkScratch, wireParentLinks, extendTrailing, incrementalRanges, false)
+}
+
+func (p *Parser) finalizeResultRootWithForestError(root *Node, source []byte, linkScratch *[]*Node, wireParentLinks, extendTrailing bool, incrementalRanges []Range, omittedErrorExtra bool) (resultErrorSummary, bool) {
 	errorSummary := resultErrorSummaryUnknown
 	compatibilityApplied := false
 	if root == nil {
@@ -1541,6 +1557,10 @@ func (p *Parser) finalizeResultRoot(root *Node, source []byte, linkScratch *[]*N
 			p.language,
 			source,
 		)
+	}
+	// Omitted ERROR extras do not appear among the children being flattened.
+	if omittedErrorExtra {
+		root.setHasError(true)
 	}
 	widenNodeSpanToRetainedChildren(root)
 	if reason := p.resultMaterializationStopReason(root.ownerArena); resultMaterializationShouldStop(reason) {

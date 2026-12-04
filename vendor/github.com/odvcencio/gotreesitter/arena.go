@@ -76,7 +76,15 @@ const (
 // It uses ref counting so trees that borrow reused subtrees can keep arena
 // memory alive safely until all dependent trees are released.
 type nodeArena struct {
-	ownership        incr.Ownership
+	views         nodeViewBacking
+	viewArena     bool
+	viewNodeLimit int
+	ownership     incr.Ownership
+	// ccore is set on the arena of a tree that internal/ccore built (and on the
+	// arena of its copies): the language tables Node.ParseState reads when it
+	// is called, and the field answers that differ from the stored field ids
+	// for public node accessors.
+	ccore            *ccoreArenaState
 	class            arenaClass
 	nodes            []Node
 	used             int
@@ -137,8 +145,7 @@ type nodeArena struct {
 	legacyIncrementalReuseCertified bool
 	legacyNoPolicyPruning           bool
 	compactReuseDependencyMu        sync.RWMutex
-	compactReuseDependencies        map[*Node]compactReuseDependency
-	compactReuseDependencyEntries   uint64
+	compactReuseDependencies        incr.DenseReceipts
 	compactReuseDependencyIndex     []compactReuseDependencyIndexEntry
 	compactReuseDependencyIndexed   bool
 	nodeFieldMetadataSlabs          []nodeFieldMetadataSlab
@@ -399,10 +406,7 @@ type nodeArenaPool struct {
 }
 
 // ArenaProfile captures node arena allocation statistics.
-// Enable with EnableArenaProfile(true) and retrieve with
-// ArenaProfileSnapshot(). The counters are plain package-level state, not
-// atomic: read and write them from a single goroutine only, with no parse
-// running concurrently.
+// Enable with EnableArenaProfile(true) and retrieve with ArenaProfileSnapshot.
 type ArenaProfile struct {
 	IncrementalAcquire uint64
 	IncrementalNew     uint64
@@ -411,29 +415,73 @@ type ArenaProfile struct {
 }
 
 var (
-	arenaProfileEnabled bool
+	arenaProfileEnabled atomic.Bool
+	arenaProfileMu      sync.Mutex
 	arenaProfileData    ArenaProfile
 )
 
 // EnableArenaProfile toggles arena pool counters.
-// This debug hook is not concurrency-safe and is intended for single-threaded
-// benchmark/profiling runs.
 func EnableArenaProfile(enabled bool) {
-	arenaProfileEnabled = enabled
+	arenaProfileEnabled.Store(enabled)
 }
 
 // ResetArenaProfile resets arena pool counters.
-// This debug hook is not concurrency-safe and is intended for single-threaded
-// benchmark/profiling runs.
 func ResetArenaProfile() {
+	arenaProfileMu.Lock()
 	arenaProfileData = ArenaProfile{}
+	arenaProfileMu.Unlock()
 }
 
 // ArenaProfileSnapshot returns current arena pool counters.
-// This debug hook is not concurrency-safe and is intended for single-threaded
-// benchmark/profiling runs.
 func ArenaProfileSnapshot() ArenaProfile {
+	arenaProfileMu.Lock()
+	defer arenaProfileMu.Unlock()
 	return arenaProfileData
+}
+
+func recordArenaAcquire(class arenaClass, allocated bool) {
+	if !arenaProfileEnabled.Load() {
+		return
+	}
+	arenaProfileMu.Lock()
+	if class == arenaClassIncremental {
+		arenaProfileData.IncrementalAcquire++
+		if allocated {
+			arenaProfileData.IncrementalNew++
+		}
+	} else {
+		arenaProfileData.FullAcquire++
+		if allocated {
+			arenaProfileData.FullNew++
+		}
+	}
+	arenaProfileMu.Unlock()
+}
+
+// forgetCheckedOut clears the slots of the pool's backing array, beyond its length, that
+// still point to a, an arena that was taken from the pool. acquire shortens the slice and
+// leaves the pointer in the array. For an arena that a core tree is attached to, that stale
+// pointer would keep the arena, and through it the core tree, reachable from a global
+// until a later release overwrote the slot, so that a dropped tree could not be collected.
+func (p *nodeArenaPool) forgetCheckedOut(a *nodeArena) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	free := p.free[:cap(p.free)]
+	for i := len(p.free); i < len(free); i++ {
+		if free[i] == a {
+			free[i] = nil
+		}
+	}
+}
+
+// forgetArenaCheckout is forgetCheckedOut on the pool the arena came from. Call it before a core
+// tree is attached to an arena that acquireNodeArena returned.
+func forgetArenaCheckout(a *nodeArena) {
+	if a.class == arenaClassIncremental {
+		incrementalArenaPool.forgetCheckedOut(a)
+	} else {
+		fullArenaPool.forgetCheckedOut(a)
+	}
 }
 
 func (p *nodeArenaPool) acquire() *nodeArena {
@@ -442,29 +490,13 @@ func (p *nodeArenaPool) acquire() *nodeArena {
 	if n == 0 {
 		p.mu.Unlock()
 		a := newNodeArena(p.class)
-		if arenaProfileEnabled {
-			switch p.class {
-			case arenaClassIncremental:
-				arenaProfileData.IncrementalAcquire++
-				arenaProfileData.IncrementalNew++
-			default:
-				arenaProfileData.FullAcquire++
-				arenaProfileData.FullNew++
-			}
-		}
+		recordArenaAcquire(p.class, true)
 		return a
 	}
 	a := p.free[n-1]
 	p.free = p.free[:n-1]
 	p.mu.Unlock()
-	if arenaProfileEnabled {
-		switch p.class {
-		case arenaClassIncremental:
-			arenaProfileData.IncrementalAcquire++
-		default:
-			arenaProfileData.FullAcquire++
-		}
-	}
+	recordArenaAcquire(p.class, false)
 	return a
 }
 
@@ -521,6 +553,8 @@ func (p *nodeArenaPool) drain() {
 func DrainArenaPools() {
 	incrementalArenaPool.drain()
 	fullArenaPool.drain()
+	nodeViewArenaPool.drain()
+	drainNodeViewBackings()
 }
 
 func nodeCapacityForBytes(slabBytes int) int {
@@ -585,15 +619,31 @@ func (a *nodeArena) Release() {
 	if a.refs.Add(-1) != 0 {
 		return
 	}
+	if a.ccore != nil {
+		a.ccore.releaseCore()
+		a.ccore = nil
+	}
+	if a.views != nil {
+		a.views.release()
+		a.views = nil
+	}
 	// Eviction guard must fire BEFORE reset(). reset() calls recomputeAllocatedBytes()
 	// which overwrites allocatedBytes with the post-trim retained value (~1-15 MB).
 	// Checking after reset() means an arena that grew to hundreds of MB during a
 	// large parse would report a small retained size and slip back into the pool.
 	if a.class == arenaClassFull && a.allocatedBytes > maxRetainedFullArenaBytes {
-		discardRejectedFullArena(a)
+		if a.viewArena {
+			nodeViewArenaPool.discard(a)
+		} else {
+			discardRejectedFullArena(a)
+		}
 		return // drop; GC collects the backing arrays without reset overhead
 	}
 	a.reset()
+	if a.viewArena {
+		nodeViewArenaPool.release(a)
+		return
+	}
 	switch a.class {
 	case arenaClassIncremental:
 		incrementalArenaPool.release(a)
@@ -621,8 +671,7 @@ func (a *nodeArena) reset() {
 	a.resetRawShapeHashCache()
 	a.resetFinalChildSidecars()
 	a.resetMissingNodeDependencies()
-	a.compactReuseDependencies = nil
-	a.compactReuseDependencyEntries = 0
+	a.compactReuseDependencies = incr.DenseReceipts{}
 	a.compactReuseDependencyIndex = nil
 	a.compactReuseDependencyIndexed = false
 	a.resetCompactCheckpointLeafSlabs()
@@ -636,7 +685,9 @@ func (a *nodeArena) reset() {
 	a.fieldSlabCursor = 0
 	a.fieldSourceSlabCursor = 0
 	a.trimPrimaryNodeCapacity()
-	a.ensureDefaultSliceSlabs()
+	if !a.viewArena {
+		a.ensureDefaultSliceSlabs()
+	}
 	a.clearBudget()
 	// Reset the intern observation tables between parses. Both are
 	// allocated lazily on first observation hit when observation is on.
@@ -1208,6 +1259,12 @@ func (a *nodeArena) allocNodeFast() *Node {
 func (a *nodeArena) allocNodeSlow() *Node {
 	if len(a.nodeSlabs) == 0 {
 		capacity := max(nodeCapacityForClass(a.class), minArenaNodeCap)
+		if a.viewArena {
+			capacity = minArenaNodeCap
+			if remaining := a.viewNodeLimit - a.used; remaining > 0 {
+				capacity = min(capacity, remaining)
+			}
+		}
 		a.nodeSlabs = append(a.nodeSlabs, nodeSlab{data: make([]Node, capacity)})
 		a.allocatedBytes += nodeBytesForCap(capacity)
 		a.nodeSlabCursor = 0
@@ -1219,6 +1276,11 @@ func (a *nodeArena) allocNodeSlow() *Node {
 		if i >= len(a.nodeSlabs) {
 			lastCap := len(a.nodeSlabs[len(a.nodeSlabs)-1].data)
 			capacity := boundedNextSlabCap(lastCap, minArenaNodeCap, int(unsafe.Sizeof(Node{})))
+			if a.viewArena {
+				if remaining := a.viewNodeLimit - a.used; remaining > 0 {
+					capacity = min(capacity, remaining)
+				}
+			}
 			a.nodeSlabs = append(a.nodeSlabs, nodeSlab{data: make([]Node, capacity)})
 			a.allocatedBytes += nodeBytesForCap(capacity)
 		}
@@ -1589,6 +1651,7 @@ func (a *nodeArena) allocNodeSliceInternal(n int, clearOut bool) []*Node {
 
 	if len(a.childSlabs) == 0 {
 		a.childSlabs = append(a.childSlabs, childSliceSlab{data: make([]*Node, defaultChildSliceCap(a.class))})
+		a.allocatedBytes += childSliceBytesForCap(defaultChildSliceCap(a.class))
 		a.childSlabCursor = 0
 	}
 	if a.childSlabCursor < 0 || a.childSlabCursor >= len(a.childSlabs) {
@@ -1636,6 +1699,7 @@ func (a *nodeArena) allocFieldIDSlice(n int) []FieldID {
 
 	if len(a.fieldSlabs) == 0 {
 		a.fieldSlabs = append(a.fieldSlabs, fieldSliceSlab{data: make([]FieldID, defaultFieldSliceCap(a.class))})
+		a.allocatedBytes += fieldSliceBytesForCap(defaultFieldSliceCap(a.class))
 		a.fieldSlabCursor = 0
 	}
 	if a.fieldSlabCursor < 0 || a.fieldSlabCursor >= len(a.fieldSlabs) {
@@ -1957,33 +2021,101 @@ func (a *nodeArena) compactCheckpointLeafBytesAllocated() int64 {
 	return total
 }
 
+// Components of nodeArena.allocatedBytes. recomputeAllocatedBytes adds them up
+// and collectArenaBreakdown reports them, both through arenaByteComponents, so
+// a component has one place to be added. arenaByteComponentFields names the
+// field that reports each one (ParseRuntime for the scanner checkpoints,
+// ArenaBreakdown for the rest); TestArenaByteComponentsHaveBreakdownFields
+// fails when a component has no such field.
+const (
+	arenaByteNodeStruct = iota
+	arenaByteViews
+	arenaByteNodeFieldMetadata
+	arenaByteNoTreeNode
+	arenaByteCompactFullLeaf
+	arenaBytePendingParent
+	arenaBytePendingChildEntry
+	arenaByteRawShape
+	arenaByteRawShapeChild
+	arenaByteRawShapeHashCache
+	arenaByteFinalChildSidecar
+	arenaByteMissingNodeDependency
+	arenaByteCompactReuseDependency
+	arenaByteLegacyReuseDependency
+	arenaByteCompactCheckpointLeaf
+	arenaByteChildSlice
+	arenaByteFieldID
+	arenaByteFieldSource
+	arenaByteColumnDependentSpan
+	arenaByteScannerCheckpoint
+	arenaByteScannerCheckpointIdentity
+	arenaByteComponentCount
+)
+
+var arenaByteComponentFields = [arenaByteComponentCount]string{
+	arenaByteNodeStruct:                "NodeStructBytesAllocated",
+	arenaByteViews:                     "ViewBytesAllocated",
+	arenaByteNodeFieldMetadata:         "NodeFieldMetadataBytesAllocated",
+	arenaByteNoTreeNode:                "NoTreeNodeBytesAllocated",
+	arenaByteCompactFullLeaf:           "CompactFullLeafBytesAllocated",
+	arenaBytePendingParent:             "PendingParentBytesAllocated",
+	arenaBytePendingChildEntry:         "PendingChildEntryBytesAllocated",
+	arenaByteRawShape:                  "RawShapeBytesAllocated",
+	arenaByteRawShapeChild:             "RawShapeChildBytesAllocated",
+	arenaByteRawShapeHashCache:         "RawShapeHashCacheBytesAllocated",
+	arenaByteFinalChildSidecar:         "FinalChildSidecarBytesAllocated",
+	arenaByteMissingNodeDependency:     "MissingNodeDependencyBytesAllocated",
+	arenaByteCompactReuseDependency:    "CompactReuseDependencyBytesAllocated",
+	arenaByteLegacyReuseDependency:     "LegacyReuseDependencyBytesAllocated",
+	arenaByteCompactCheckpointLeaf:     "CompactCheckpointLeafBytesAllocated",
+	arenaByteChildSlice:                "ChildSliceBytesAllocated",
+	arenaByteFieldID:                   "FieldIDBytesAllocated",
+	arenaByteFieldSource:               "FieldSourceBytesAllocated",
+	arenaByteColumnDependentSpan:       "ColumnDependentSpanBytesAllocated",
+	arenaByteScannerCheckpoint:         "ExternalScannerCheckpointBytesAllocated",
+	arenaByteScannerCheckpointIdentity: "CheckpointIdentityBytesAllocated",
+}
+
+// arenaByteComponents returns the bytes of every component counted in
+// allocatedBytes. It returns an array so the reset path allocates nothing.
+func (a *nodeArena) arenaByteComponents() (c [arenaByteComponentCount]int64) {
+	if a == nil {
+		return c
+	}
+	if a.views != nil {
+		c[arenaByteViews] = int64(a.views.retainedBytes())
+	}
+	c[arenaByteNodeStruct] = a.nodeStructBytesAllocated()
+	c[arenaByteNodeFieldMetadata] = a.nodeFieldMetadataBytesAllocated()
+	c[arenaByteNoTreeNode] = a.noTreeNodeBytesAllocated()
+	c[arenaByteCompactFullLeaf] = a.compactFullLeafBytesAllocated()
+	c[arenaBytePendingParent] = a.pendingParentBytesAllocated()
+	c[arenaBytePendingChildEntry] = a.pendingChildEntryBytesAllocated()
+	c[arenaByteRawShape] = a.rawShapeBytesAllocated()
+	c[arenaByteRawShapeChild] = a.rawShapeChildBytesAllocated()
+	c[arenaByteRawShapeHashCache] = a.rawShapeHashCacheBytesAllocated()
+	c[arenaByteFinalChildSidecar] = a.finalChildSidecarBytesAllocated()
+	c[arenaByteMissingNodeDependency] = missingNodeDependencyEntryBytesForCap(cap(a.missingNodeDependencies))
+	c[arenaByteCompactReuseDependency] = a.compactReuseDependencyBytesAllocated()
+	c[arenaByteLegacyReuseDependency] = a.legacyReuseDependencyBytesAllocated()
+	c[arenaByteCompactCheckpointLeaf] = a.compactCheckpointLeafBytesAllocated()
+	c[arenaByteChildSlice] = a.childSliceBytesAllocated()
+	c[arenaByteFieldID] = a.fieldIDBytesAllocated()
+	c[arenaByteFieldSource] = a.fieldSourceBytesAllocated()
+	c[arenaByteColumnDependentSpan] = columnDependentSpanBytesForCap(cap(a.columnDependentSpans))
+	c[arenaByteScannerCheckpoint] = a.externalScannerCheckpointBytesAllocated()
+	c[arenaByteScannerCheckpointIdentity] = a.externalScannerCheckpointIdentity.bytesAllocated()
+	return c
+}
+
 func (a *nodeArena) recomputeAllocatedBytes() {
 	if a == nil {
 		return
 	}
-	total := a.nodeStructBytesAllocated() +
-		a.nodeFieldMetadataBytesAllocated() +
-		a.noTreeNodeBytesAllocated() +
-		a.compactFullLeafBytesAllocated() +
-		a.pendingParentBytesAllocated() +
-		a.pendingChildEntryBytesAllocated() +
-		a.rawShapeBytesAllocated() +
-		a.rawShapeChildBytesAllocated() +
-		a.rawShapeHashCacheBytesAllocated() +
-		a.finalChildSidecarBytesAllocated() +
-		missingNodeDependencyEntryBytesForCap(cap(a.missingNodeDependencies)) +
-		a.compactReuseDependencyBytesAllocated() +
-		a.legacyReuseDependencyBytesAllocated() +
-		a.compactCheckpointLeafBytesAllocated() +
-		a.childSliceBytesAllocated() +
-		a.fieldIDBytesAllocated() +
-		a.fieldSourceBytesAllocated() +
-		columnDependentSpanBytesForCap(cap(a.columnDependentSpans))
-	total += a.externalScannerNodeCheckpoints.bytesAllocated()
-	for i := range a.externalScannerNodeCheckpointSlabs {
-		total += a.externalScannerNodeCheckpointSlabs[i].checkpoints.bytesAllocated()
+	var total int64
+	for _, n := range a.arenaByteComponents() {
+		total += n
 	}
-	total += a.externalScannerCheckpointIdentity.bytesAllocated()
 	a.allocatedBytes = total
 }
 
@@ -2317,6 +2449,7 @@ func (a *nodeArena) collectArenaBreakdown() *ArenaBreakdown {
 	if a == nil {
 		return nil
 	}
+	components := a.arenaByteComponents()
 	nodeUsage := a.nodeUsageStats()
 	fieldSourceElements := a.fieldSourceElementsUsed()
 	if payload := a.externalScannerSnapshotPayloadBytes; fieldSourceElements >= payload {
@@ -2325,28 +2458,31 @@ func (a *nodeArena) collectArenaBreakdown() *ArenaBreakdown {
 		fieldSourceElements = 0
 	}
 	breakdown := &ArenaBreakdown{
-		LegacyReuseDependencyBytesAllocated:  a.legacyReuseDependencyBytesAllocated(),
-		CompactReuseDependencyBytesAllocated: a.compactReuseDependencyBytesAllocated(),
+		LegacyReuseDependencyBytesAllocated:  components[arenaByteLegacyReuseDependency],
+		CompactReuseDependencyBytesAllocated: components[arenaByteCompactReuseDependency],
 
-		NodeStructBytesAllocated:            a.nodeStructBytesAllocated(),
-		NodeFieldMetadataBytesAllocated:     a.nodeFieldMetadataBytesAllocated(),
-		NoTreeNodeBytesAllocated:            a.noTreeNodeBytesAllocated(),
-		CompactFullLeafBytesAllocated:       a.compactFullLeafBytesAllocated(),
-		PendingParentBytesAllocated:         a.pendingParentBytesAllocated(),
-		PendingChildEntryBytesAllocated:     a.pendingChildEntryBytesAllocated(),
-		RawShapeBytesAllocated:              a.rawShapeBytesAllocated(),
-		RawShapeChildBytesAllocated:         a.rawShapeChildBytesAllocated(),
-		RawShapeHashCacheBytesAllocated:     a.rawShapeHashCacheBytesAllocated(),
-		FinalChildSidecarBytesAllocated:     a.finalChildSidecarBytesAllocated(),
-		MissingNodeDependencyBytesAllocated: missingNodeDependencyEntryBytesForCap(cap(a.missingNodeDependencies)),
-		CompactCheckpointLeafBytesAllocated: a.compactCheckpointLeafBytesAllocated(),
+		NodeStructBytesAllocated:            components[arenaByteNodeStruct],
+		NodeFieldMetadataBytesAllocated:     components[arenaByteNodeFieldMetadata],
+		NoTreeNodeBytesAllocated:            components[arenaByteNoTreeNode],
+		CompactFullLeafBytesAllocated:       components[arenaByteCompactFullLeaf],
+		PendingParentBytesAllocated:         components[arenaBytePendingParent],
+		PendingChildEntryBytesAllocated:     components[arenaBytePendingChildEntry],
+		RawShapeBytesAllocated:              components[arenaByteRawShape],
+		RawShapeChildBytesAllocated:         components[arenaByteRawShapeChild],
+		RawShapeHashCacheBytesAllocated:     components[arenaByteRawShapeHashCache],
+		FinalChildSidecarBytesAllocated:     components[arenaByteFinalChildSidecar],
+		MissingNodeDependencyBytesAllocated: components[arenaByteMissingNodeDependency],
+		CompactCheckpointLeafBytesAllocated: components[arenaByteCompactCheckpointLeaf],
+		ColumnDependentSpanBytesAllocated:   components[arenaByteColumnDependentSpan],
+		ViewBytesAllocated:                  components[arenaByteViews],
+		CheckpointIdentityBytesAllocated:    components[arenaByteScannerCheckpointIdentity],
 		MissingNodeDependencyCount:          uint64(len(a.missingNodeDependencies)),
 		PendingChildEntriesAllocated:        a.pendingChildEntriesAllocated,
 		PendingChildEntryCapacity:           a.pendingChildEntryCapacity(),
 		PendingChildEntryWaste:              a.pendingChildEntryWaste(),
-		ChildSliceBytesAllocated:            a.childSliceBytesAllocated(),
-		FieldIDBytesAllocated:               a.fieldIDBytesAllocated(),
-		FieldSourceBytesAllocated:           a.fieldSourceBytesAllocated(),
+		ChildSliceBytesAllocated:            components[arenaByteChildSlice],
+		FieldIDBytesAllocated:               components[arenaByteFieldID],
+		FieldSourceBytesAllocated:           components[arenaByteFieldSource],
 		ArenaNodesConstructed:               nodeUsage.live,
 		NodeLiveCount:                       nodeUsage.live,
 		NodeCapacityCount:                   nodeUsage.capacity,
