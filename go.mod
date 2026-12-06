@@ -10,7 +10,7 @@ require (
 	github.com/kballard/go-shellquote v0.0.0-20180428030007-95032a82bc51
 	// Implements: REQ-LANG-013
 	github.com/odvcencio/gotreesitter v0.58.0
-	github.com/sourcegraph/jsonrpc2 v0.2.3
+	github.com/sourcegraph/jsonrpc2 v0.2.5
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	github.com/spf13/viper v1.21.0

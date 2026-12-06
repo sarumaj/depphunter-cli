@@ -67,7 +67,7 @@ github.com/pelletier/go-toml/v2/unstable
 ## explicit; go 1.23.0
 github.com/sagikazarmark/locafero
 github.com/sagikazarmark/locafero/internal/queue
-# github.com/sourcegraph/jsonrpc2 v0.2.3
+# github.com/sourcegraph/jsonrpc2 v0.2.5
 ## explicit; go 1.12
 github.com/sourcegraph/jsonrpc2
 # github.com/spf13/afero v1.15.0
