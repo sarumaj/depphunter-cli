@@ -35,7 +35,7 @@ func NewGrammar(name string, language *ts.Language, query string) (*Grammar, err
 	g := &Grammar{name: name, language: language, query: q}
 	g.parsers.New = func() any {
 		p := ts.NewParser(language)
-		p.SetTimeoutMicros(parseTimeout)
+		p.SetTimeoutMicros(parseTimeout * timeoutScale)
 		return p
 	}
 	return g, nil
