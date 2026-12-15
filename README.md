@@ -417,10 +417,13 @@ When a budget is reached:
   directories from being entered: the ones already counted are read. Walking,
   it counts the directories entered; through git, the directories that hold a
   file taken.
-- **Symbols.** Every file is still parsed and its imports resolved; the budget
-  is shared evenly over the files still to come, whatever their language, so
-  every file keeps some of its symbols. The default leaves the 10 000-file
-  reference project of REQ-LANG-029 (about 440 000 symbols) whole.
+- **Symbols.** Every file is still parsed and its imports resolved, and the
+  symbols are placed once every file has been read. When they fit, all of them
+  are kept; when they do not, the budget is shared max-min fair, whatever the
+  language: each file keeps up to the same number of its first symbols, so
+  small files keep all of theirs and only the largest are cut. The default
+  leaves the 10 000-file reference project of REQ-LANG-029 (about 440 000
+  symbols) whole.
 - **Time, memory.** The analysis stops where it is and the map shows what it
   had by then: files listed but not yet measured are drawn from their size,
   and files not yet parsed have no imports or symbols; the banner counts both.
@@ -430,8 +433,11 @@ left out, and the log has a `warning:` line for each (which the VS Code
 extension shows as a notification). A run the scan's budgets, the time limit or
 the memory guard cut short keeps the extraction cache entries of the files it
 did not reach. Under `--watch`, a re-analysis that the time limit or the memory
-guard stopped does not replace a map they did not: the map keeps the previous
-analysis until the next change.
+guard stopped replaces the map only when it is missing no more than the map
+shown (files left out, directories not entered, files not measured or parsed).
+When it is not put in place, the banner says "Map not updated" and why, the VS
+Code extension shows a notification, and the directories it found are watched
+all the same; the next change analyzes again.
 
 The memory limit is `--max-memory` when given, else `GOMEMLIMIT`, else three
 quarters of the smaller of the process's cgroup limit (a container's or a
@@ -440,8 +446,8 @@ memory, else 4 GiB. Where other processes share that limit, three quarters of
 it may still be more than is free. The Go runtime collects harder as the heap
 nears the limit, and an analysis stops once its live heap has grown by half of
 what was left under the limit when it started; the other half is for encoding
-and serving the graph. What was live before - under `--watch`, the map being
-replaced - is not counted against it.
+and serving the graph. A `--watch` re-analysis may grow the heap by as much as
+the first analysis could, on top of the map it is about to replace.
 
 Listing a tree, depphunter never follows a symbolic link (a link back up the
 tree or to `/` cannot loop it), never opens a socket, named pipe or device,
@@ -451,12 +457,28 @@ are not entered), and skips what it cannot read. Where it reaches the home
 directory it also skips what package managers, toolchains, editors and
 desktops keep there - `.local`, `.config`, `.npm`, `.cargo`, `.rustup`, `.m2`,
 `go/pkg`, `snap`, `Library`, `AppData` and the like - on top of the built-in
-ignore list. These rules hold for git's listing too, where the built-in list
-applies to the files git does not track (a committed `vendor/` stays), and
-git's listing is read as it comes and cut at four times `--max-files`, so a
-home directory under git is never held whole. The log counts what was skipped.
-Run on a home directory, a directory holding one (`/home`) or a file system
-root, depphunter warns and goes on.
+ignore list. Through git, the home directory's list, other file systems and
+links are left out too, the home directory's directories by git itself; the
+built-in ignore list is not used, since `.gitignore` says what is generated (an
+untracked file in a package named `build` is listed, a committed `vendor/`
+stays). The tracked files are read whole; the untracked ones are read as git
+writes them and cut at four times `--max-files`. The log counts what was
+skipped. Run on a home directory, a directory holding one (`/home`) or a file
+system root, depphunter warns and goes on.
+
+Known limits:
+
+- On a home directory under git (dotfiles), the home directory's list leaves
+  out tracked files too, such as a committed `.config/`.
+- Through git, a tracked file on another file system than the root (a data
+  directory mounted into the repository) is left out like the walk's mounts.
+- Through git, what `.gitignore` does not ignore is listed by git before any
+  budget applies: an untracked tree of millions of files costs git the time to
+  list it, though depphunter holds no more than the cut.
+- At the default budgets a map can hold a million symbols: a JSON document of
+  about 170 MB that takes a browser tab around a gigabyte to build. A desktop
+  browser manages; a VS Code webview or a small machine may not, and
+  `--max-symbols` is the setting to lower.
 
 ### Exports
 

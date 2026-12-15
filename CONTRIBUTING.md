@@ -402,17 +402,24 @@ held:
   `work`, and on its return check the run's context for an error first.
 - The symbol budget is applied where symbols become nodes
   (`builder.fileResult`): every file is still parsed and resolved, since that
-  is what the edges need. What is left of it is shared evenly over the claimed
-  files still to come, so plugin order does not decide who gets symbols.
-- `guard.NewHeap` takes the live heap (`/gc/heap/live:bytes`) when the run
-  starts as its baseline, and reads it every 50 ms and between plugins. Tests
+  is what the edges need. With a budget, the symbols wait in
+  `builder.pending` until every plugin has run; `placeSymbols` keeps them all
+  when they fit and otherwise shares the budget max-min fair (`fairShare`), so
+  neither plugin order nor file order decides who gets symbols.
+- `guard.NewHeap` collects garbage and takes the live heap
+  (`/gc/heap/live:bytes`) as its baseline when the run starts, and reads it
+  every 50 ms and between plugins. A `--watch` re-analysis is given the first
+  analysis's allowance (`Options.HeapAllowance`). Tests
   swap `heapLive` and `watchEvery` in `internal/analyze` rather than allocate
   their way to a limit.
 - A run the scan's budgets or a stop cut short calls `cache.KeepAll`, so the
   entries of files it did not reach survive to the next run; one short of
   symbols only prunes as usual.
-- Under `--watch`, `app.reanalyze` does not replace a map with one a stop cut
-  short (`stoppedShort`).
+- Under `--watch`, `app.reanalyze` does not replace a map with one a stop made
+  more incomplete (`notBetter`). It publishes why with `server.SetStatus` (the
+  `status` event, and a stream's greeting), logs `warning: map not updated: …`,
+  and resyncs the watcher all the same. `internal/app/serve_test.go` drives it
+  with an analysis of its own (`app.run`).
 
 ### The language plugin contract
 
