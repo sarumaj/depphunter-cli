@@ -541,7 +541,10 @@ async function launching(folder: { root: string; name: string }, cancel: vscode.
         const link = token.onCancellationRequested(() => cancel.cancel());
         try {
           if (cancel.token.isCancellationRequested) throw new vscode.CancellationError();
-          return await start(folder.root, home, log, cancel.token);
+          return await start(folder.root, home, log, cancel.token, warning => {
+            void vscode.window.showWarningMessage(`depphunter for ${folder.name}: ${warning}`, 'Show Log')
+              .then(answer => { if (answer === 'Show Log') log.show(); });
+          });
         } finally {
           link.dispose();
         }

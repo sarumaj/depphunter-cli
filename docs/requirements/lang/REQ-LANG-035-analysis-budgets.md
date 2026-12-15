@@ -32,9 +32,12 @@ top of the tree whole: a walk **shall** go breadth first, and git's listing
 bytes is reached, the scan **shall** take no more files and enter no more
 directories; reaching the directory budget **shall** stop only new
 directories from being entered, and the directories already counted **shall**
-still be read. git's listing **shall** be read as git writes it and cut once it
-holds four times `--max-files` files. The symbol budget **shall** be shared
-evenly over the files still to come, whichever plugin claims them. A file over
+still be read. git's listing of untracked files **shall** be read as git writes
+it and cut once four times `--max-files` files are held. The symbol budget
+**shall** be applied once every file has been read: when the symbols fit, all
+**shall** be kept, and when they do not, each file **shall** keep up to the same
+number of its first symbols, the largest number that fits, whichever plugin
+claims it. A file over
 `--max-file-size`, which is not read, **shall not**
 count against the byte budget. Files and directories an `--exclude` glob
 matches **shall not** count against any budget. A project configuration file
@@ -64,8 +67,11 @@ every file's symbols rather than leaving the last plugin's files with none.
 3. With `--max-dirs 5` and five subdirectories at the top, each holding a file
    and a subdirectory, all five are read.
 4. A budget of 8 symbols over two Go and two Python files of four symbols
-   each puts two on each file.
-5. git's listing is cut at four times `--max-files`.
+   each puts two on each file. A budget of 200 over one file of 90 symbols and
+   nine of one keeps all 99; one of 50 cuts the large file to 41, keeps the
+   nine whole, and says 50 are on the map.
+5. git's untracked listing is cut at four times `--max-files`; the tracked
+   files are read whole and taken by depth.
 6. git's listing is cut the same way as a walk, shallowest first.
 7. A directory an exclude glob names is not entered and costs nothing.
 8. The defaults hold, flags, environment and the user file set the budgets,

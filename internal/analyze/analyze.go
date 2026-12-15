@@ -60,6 +60,10 @@ type Options struct {
 	MaxSymbols  int
 	MaxTime     time.Duration
 	MemoryLimit int64
+	// HeapAllowance is how much the analysis may add to the live heap; 0 derives it
+	// from the memory limit (guard.NewHeap). A --watch re-analysis passes the first
+	// analysis's (Stats.HeapAllowance).
+	HeapAllowance uint64
 }
 
 // Traced is the optional half of a Registry that can say how it answered each
@@ -97,8 +101,11 @@ type Discovered interface{ Report() []trace.Source }
 type Stats struct {
 	Files, Parsed, Cached int
 	// Skipped is what the scan passed over by rule (internal/scan).
-	Skipped     scan.Skipped
-	ParsedFiles []string // paths whose contents were (re-)parsed
+	Skipped scan.Skipped
+	// HeapAllowance is what the memory guard allowed this analysis to add to the
+	// live heap; 0 without a memory limit.
+	HeapAllowance uint64
+	ParsedFiles   []string // paths whose contents were (re-)parsed
 	// Resolution is Options.Trace, filled in, for callers that would rather not keep
 	// hold of what they passed.
 	Resolution *trace.Report
@@ -128,7 +135,8 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 		timer := time.AfterFunc(options.MaxTime, func() { stop(guard.ErrTime) })
 		defer timer.Stop()
 	}
-	heap := guard.NewHeap(options.MemoryLimit, heapLive)
+	heap := guard.NewHeap(options.MemoryLimit, options.HeapAllowance, heapLive)
+	stats.HeapAllowance = heap.Allowance()
 	go heap.Watch(work, stop, watchEvery)
 
 	scanned, err := scan.Run(work, root, options.Scan)
@@ -151,9 +159,7 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 		options.Indexes = nil
 	}
 	b := newBuilder(root, files, options)
-	// The symbol budget is shared over every file a plugin claims, whichever plugin
-	// it is (fileResult); and after a stop, what was claimed but never parsed is
-	// counted.
+	// After a stop, what was claimed but never parsed is counted.
 	claimed := 0
 	for _, p := range options.Plugins {
 		for _, f := range lang.Claimed(p, files) {
@@ -162,7 +168,6 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 			}
 		}
 	}
-	b.symbolFiles = claimed
 	counts := &counts{}
 	for _, p := range options.Plugins {
 		if heap.Check(stop) || work.Err() != nil {
@@ -178,6 +183,7 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 	}
 	// Taken now: a time limit that runs out while the graph is finished cost nothing.
 	cause := context.Cause(work)
+	b.placeSymbols()
 	b.relocate(options.Registry)
 	b.link()
 	stats.Parsed, stats.Cached, stats.ParsedFiles = int(counts.parsed.Load()), int(counts.cached.Load()), counts.files
@@ -223,7 +229,7 @@ func (b *builder) partial(scanned *scan.Result, cause error, options Options, un
 		}
 	}
 	if p.Symbols > 0 {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("only %d symbols are on the map (--max-symbols), shared over the files: %d more were found", options.MaxSymbols, p.Symbols))
+		p.Warnings = append(p.Warnings, fmt.Sprintf("%d symbols are on the map (--max-symbols %d), the largest files cut first: %d more were found", b.symbols, options.MaxSymbols, p.Symbols))
 	}
 	var stopped string
 	switch {
@@ -356,9 +362,6 @@ func (b *builder) runPlugin(ctx context.Context, p lang.Plugin, root string, fil
 		if result := results[f.Path]; result != nil {
 			b.fileResult(f.Path, result, ecosystems)
 		}
-		if lang.Readable(f) {
-			b.symbolFiles--
-		}
 	}
 	// Only now, with every direct package of this plugin on the graph, is there
 	// something to walk out from.
@@ -461,9 +464,10 @@ type builder struct {
 	private  func(ecosystem, packageName string) bool
 	report   *trace.Report
 	// maxSymbols is Options.MaxSymbols; symbols counts the symbols on the graph and
-	// droppedSymbols those the budget kept off it; symbolFiles is how many claimed
-	// files are still to come, over which what is left of the budget is shared.
-	maxSymbols, symbols, droppedSymbols, symbolFiles int
+	// droppedSymbols those the budget kept off it. With a budget, symbols wait in
+	// pending until every plugin has run, since only the total says what to cut.
+	maxSymbols, symbols, droppedSymbols int
+	pending                             []fileSymbols
 }
 
 // transitiveWorkers is how many packages are asked about at once. A lock file
@@ -590,26 +594,84 @@ func (b *builder) directory(p string) string {
 	return id
 }
 
+// fileSymbols are the symbols one file declares, waiting for the symbol budget.
+type fileSymbols struct {
+	file    string
+	symbols []lang.Symbol
+}
+
+// addSymbols puts symbols of file on the graph.
+func (b *builder) addSymbols(file string, symbols []lang.Symbol) {
+	fileID := graph.FileID(file)
+	for _, s := range symbols {
+		b.symbols++
+		b.add(&graph.Node{ID: graph.SymbolID(file, s.Name), Kind: graph.KindSymbol, Name: s.Name, SymbolKind: s.Kind, Line: s.Line, Parent: fileID})
+	}
+}
+
+// placeSymbols puts the pending symbols on the graph within the symbol budget, now
+// that every plugin has run and the total is known. When they fit, every one goes
+// on; when they do not, the budget is shared max-min fair: each file keeps up to
+// the same number of its first symbols, the largest that keeps the total within the
+// budget, so a file with fewer keeps all of its own and only the largest files are
+// cut. What that leaves of the budget goes one symbol each to the cut files, in
+// order.
+//
+// Implements: REQ-LANG-035
+func (b *builder) placeSymbols() {
+	total := 0
+	for _, p := range b.pending {
+		total += len(p.symbols)
+	}
+	keep := total // the most any file keeps
+	if total > b.maxSymbols {
+		keep = fairShare(b.pending, b.maxSymbols)
+	}
+	spare := b.maxSymbols
+	for _, p := range b.pending {
+		spare -= min(len(p.symbols), keep)
+	}
+	for _, p := range b.pending {
+		n := min(len(p.symbols), keep)
+		if n < len(p.symbols) && spare > 0 {
+			n++
+			spare--
+		}
+		b.addSymbols(p.file, p.symbols[:n])
+		b.droppedSymbols += len(p.symbols) - n
+	}
+	b.pending = nil
+}
+
+// fairShare is the largest number of symbols every file may keep (fewer where it
+// has fewer) with the total within budget.
+func fairShare(files []fileSymbols, budget int) int {
+	sizes := make([]int, len(files))
+	for i, f := range files {
+		sizes[i] = len(f.symbols)
+	}
+	slices.Sort(sizes)
+	used := 0
+	for i, n := range sizes {
+		// Every file from i on is at least n long: capping them all at n costs
+		// used + n*(len-i). If that is over budget, the cap lies below n.
+		if rest := len(sizes) - i; used+n*rest > budget {
+			return (budget - used) / rest
+		}
+		used += n
+	}
+	return sizes[len(sizes)-1]
+}
+
 // Implements: REQ-MOD-002, REQ-MOD-003
 func (b *builder) fileResult(file string, result *lang.FileResult, ecosystems map[string]lang.Ecosystem) {
 	fileID := graph.FileID(file)
-	// Implements: REQ-LANG-035
-	share := len(result.Symbols)
 	if b.maxSymbols > 0 {
-		// What is left of the budget, shared evenly over the files still to come,
-		// whichever plugin claims them: a file that uses less of its share leaves
-		// it to the ones after it, and the last plugin's files get as much as the
-		// first's.
-		left := max(0, b.maxSymbols-b.symbols)
-		share = min(share, (left+max(1, b.symbolFiles)-1)/max(1, b.symbolFiles))
-	}
-	for i, s := range result.Symbols {
-		if i >= share {
-			b.droppedSymbols++
-			continue
+		if len(result.Symbols) > 0 {
+			b.pending = append(b.pending, fileSymbols{file, result.Symbols})
 		}
-		b.symbols++
-		b.add(&graph.Node{ID: graph.SymbolID(file, s.Name), Kind: graph.KindSymbol, Name: s.Name, SymbolKind: s.Kind, Line: s.Line, Parent: fileID})
+	} else {
+		b.addSymbols(file, result.Symbols)
 	}
 	for _, imported := range result.Imports {
 		to := b.target(imported.Target, ecosystems)

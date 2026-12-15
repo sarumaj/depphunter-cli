@@ -8,6 +8,7 @@ import (
 	"context"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -368,16 +369,26 @@ func (r rules) otherDevice(info fs.FileInfo) bool {
 }
 
 // skippedBy is the outermost directory above the file relative that the home
-// directory's list skips - or, with builtIn, the built-in ignore list - and "" when
-// none is.
-func (r rules) skippedBy(relative string, builtIn bool) string {
+// directory's list skips, and "" when none is.
+func (r rules) skippedBy(relative string) string {
 	var found string
 	for d := path.Dir(relative); d != "."; d = path.Dir(d) {
-		if r.home[d] || builtIn && defaultIgnore[path.Base(d)] {
+		if r.home[d] {
 			found = d // the outermost one, so that one directory is counted once
 		}
 	}
 	return found
+}
+
+// pathspecs are the home directory's list as pathspecs git excludes, so that git
+// does not even list what is in them: on a home directory under git that is
+// millions of cached files.
+func (r rules) pathspecs() []string {
+	specs := []string{"--", "."}
+	for _, d := range slices.Sorted(maps.Keys(r.home)) {
+		specs = append(specs, ":(exclude,literal)"+d)
+	}
+	return specs
 }
 
 // gitListingFactor is how many times MaxFiles git may list before the listing is cut:
@@ -387,14 +398,15 @@ func (r rules) skippedBy(relative string, builtIn bool) string {
 const gitListingFactor = 4
 
 // gitFiles lists tracked and untracked-but-not-ignored files, which honors every
-// .gitignore, .git/info/exclude and the global excludes file for free.
+// .gitignore, .git/info/exclude and the global excludes file for free: under git,
+// those say what is generated, and the built-in ignore list, made for a walk that has
+// none of them, does not apply - a new file in a package named build/ is source.
 //
-// The walk's rules hold here too: files the exclude globs match, what a home
-// directory keeps, other file systems and symbolic links are left out; and so is
-// what the built-in ignore list names, among the files git does not track - a
-// repository that commits vendor/ means it, an untracked node_modules is only
-// there. The listing is read as git writes it and cut at gitListingFactor times
-// MaxFiles, rather than held whole.
+// The walk's other rules hold here too: files the exclude globs match, what a home
+// directory keeps (which git is told to leave out itself), other file systems and
+// symbolic links are left out. The tracked files are bounded by the index and read
+// whole, so the budgets choose among them by depth; the untracked ones are read as
+// git writes them and cut once gitListingFactor times MaxFiles are held.
 //
 // Duplicates - a file with merge conflicts is listed once per stage - are dropped
 // here rather than with --deduplicate, which needs git 2.31; an older git refuses
@@ -408,23 +420,39 @@ func gitFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, er
 	}
 	skipped := &b.result.Skipped
 	ignored, mounts := map[string]bool{}, map[string]bool{}
-	seen := map[string]bool{}
+	// git leaves the home directory's list out itself (pathspecs); the ones there
+	// are counted here, as the walk counts them.
+	for d := range r.home {
+		if info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(d))); err == nil && info.IsDir() {
+			ignored[d] = true
+			skipped.Ignored++
+		}
+	}
 	var entries []entry
 	for _, untracked := range []bool{false, true} {
 		arguments := []string{"ls-files", "-z", "--cached"}
 		if untracked {
 			arguments = []string{"ls-files", "-z", "--others", "--exclude-standard"}
 		}
+		arguments = append(arguments, r.pathspecs()...)
+		// Only the index repeats a path (once per merge stage); the untracked files
+		// are each listed once, and are not remembered.
+		var seen map[string]bool
+		if !untracked {
+			seen = map[string]bool{}
+		}
 		cut := false
 		err := gitList(ctx, root, arguments, func(p string) bool {
-			if seen[p] {
-				return true
+			if seen != nil {
+				if seen[p] {
+					return true
+				}
+				seen[p] = true
 			}
-			seen[p] = true
 			if excluded(p, r.exclude) {
 				return true
 			}
-			if d := r.skippedBy(p, untracked); d != "" {
+			if d := r.skippedBy(p); d != "" {
 				if !ignored[d] {
 					ignored[d] = true
 					skipped.Ignored++
@@ -448,7 +476,7 @@ func gitFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, er
 				}
 			default:
 				entries = append(entries, entry{path: p, size: fileInfo.Size()})
-				if limit > 0 && len(entries) >= limit {
+				if untracked && limit > 0 && len(entries) >= limit {
 					cut = true
 					return false
 				}
@@ -464,7 +492,6 @@ func gitFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, er
 		if cut {
 			b.reach("listing")
 			b.result.Listed = limit
-			break
 		}
 	}
 	return entries, nil

@@ -21,10 +21,9 @@ reaches the user's home directory, it **shall** also skip the directories
 package managers, toolchains, editors and desktops keep there (among them
 `.local`, `.config`, `.npm`, `.cargo`, `.rustup`, `.m2`, `go/pkg`, `snap` and
 `Library`); the same names elsewhere **shall** be kept. Through git, the
-built-in ignore list (REQ-LANG-018) **shall** apply to the files git does not
-track. The system **shall** count what it skipped by each of these rules and
-**shall** log the counts when it skipped a link, a special file, another file
-system or an unreadable directory.
+built-in ignore list (REQ-LANG-018) **shall not** apply: git's ignore files say
+what is generated. The system **shall** count what it skipped by each of these
+rules and **shall** log the counts when it skipped anything.
 
 ## Rationale
 
@@ -47,9 +46,11 @@ only to the home directory.
 3. An unreadable directory is counted and does not fail the scan.
 4. A directory on another file system is not entered, and a file git lists on
    one is left out.
-5. Through git, with the home directory as the root, `.npm`, `.local`,
-   `go/pkg` and an untracked `node_modules` are left out, and a tracked
-   `vendor` is kept.
+5. Through git, with the home directory as the root, `.npm`, `.local` and
+   `go/pkg` are left out, and a tracked `vendor` and an untracked
+   `node_modules` nothing ignores are kept.
+6. Through git, untracked files under `internal/build`, `cmd/bin` and
+   `internal/target` are listed, and a directory `.gitignore` names is not.
 
 ## Notes
 

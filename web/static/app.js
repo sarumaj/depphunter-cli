@@ -689,22 +689,33 @@ function setModel(graph, version) {
 }
 
 // The banner over the map that says what a budget of the analysis left out: the map
-// is then of part of the tree, and nothing else on it would say so. Dismissed, it
-// stays away until a graph says something else.
+// is then of part of the tree, and nothing else on it would say so. It also says when
+// the map shown is not the latest analysis (the server's status: a --watch
+// re-analysis that stopped short and was not put in its place). Dismissed, it stays
+// away until there is something else to say.
 // Implements: REQ-MAP-067
-let partialShown = '';
+let partialShown = '', partialNotesNow = [], staleNow = '';
 function showPartial(partial) {
-  const notes = partialNotes(partial);
+  partialNotesNow = partialNotes(partial);
+  drawBanner();
+}
+function setStale(message) {
+  staleNow = message || '';
+  drawBanner();
+}
+function drawBanner() {
   const banner = $('partial');
   if (!banner) return;
-  const text = notes.join(' ');
+  const text = [staleNow, ...partialNotesNow].join(' ');
   if (text === partialShown) return;
   partialShown = text;
-  banner.hidden = !notes.length;
-  $('partial-text').replaceChildren(
-    h('strong', {}, 'Part of the tree is shown. '),
-    ...notes.map(n => h('span', {}, n + ' ')),
-    h('span', { class: 'hint' }, 'A directory\'s panel counts what was left out of it; raise the limit named to see more.'));
+  banner.hidden = !text;
+  const stale = staleNow ? [h('strong', {}, 'Map not updated. '), h('span', {}, staleNow.replace(/^map not updated: /, '') + '. ')] : [];
+  const notes = partialNotesNow.length
+    ? [h('strong', {}, 'Part of the tree is shown. '), ...partialNotesNow.map(n => h('span', {}, n + ' ')),
+      h('span', { class: 'hint' }, 'A directory\'s panel counts what was left out of it; raise the limit named to see more.')]
+    : [];
+  $('partial-text').replaceChildren(...stale, ...notes);
 }
 
 // ---------------------------------------------------------------- live updates
@@ -743,11 +754,14 @@ function connectEvents() {
   es.addEventListener('hello', e => {
     const first = !greeted;
     greeted = true;
+    setStale(JSON.parse(e.data).status);
     if (first || JSON.parse(e.data).resumed) return;
     queueReload([]);
     adoptSession();
   });
   es.addEventListener('graph', e => queueReload(JSON.parse(e.data).changed || []));
+  // Implements: REQ-MAP-067
+  es.addEventListener('status', e => setStale(JSON.parse(e.data).message));
   es.addEventListener('history', () => loadLazy('history', setHistory));
   es.addEventListener('references', () => loadLazy('references', applyReferences));
   es.addEventListener('findings', () => loadLazy('findings', applyFindings));

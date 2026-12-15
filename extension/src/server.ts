@@ -56,6 +56,10 @@ const READY = /\bserving at (\S+)/;
 // of the analysis left part of the tree off the map (--max-files and the others).
 // Implements: REQ-EXT-039
 const WARNING = /\bwarning: (.+)$/;
+// Of the warnings the server logs once it is serving, the one the user should hear
+// of: a --watch re-analysis that stopped short was not put on the map, which keeps
+// showing an older analysis. The others repeat what the banner on the map says.
+const LATER = /\bwarning: (map not updated: .+)$/;
 
 export interface Running {
   readonly url: string;
@@ -77,7 +81,10 @@ export class StartError extends Error {
  * token is canceled; in every one of those cases nothing is left running.
  * Implements: REQ-EXT-017, REQ-EXT-019, REQ-EXT-023
  */
-export function start(root: string, home: string | undefined, log: vscode.OutputChannel, token: vscode.CancellationToken): Promise<Running> {
+export function start(
+  root: string, home: string | undefined, log: vscode.OutputChannel, token: vscode.CancellationToken,
+  later?: (warning: string) => void,
+): Promise<Running> {
   const config = vscode.workspace.getConfiguration('depphunter', vscode.Uri.file(root));
   const bin = binaryFor(config.get<string>('path'), home);
   const args = argv(config, root);
@@ -111,10 +118,18 @@ export function start(root: string, home: string | undefined, log: vscode.Output
     const read = (chunk: Buffer) => {
       const text = chunk.toString();
       log.append(text);
-      if (settled) return;
       pending += text;
       const lines = pending.split('\n');
       pending = lines.pop() ?? '';
+      if (settled) {
+        // Implements: REQ-EXT-039
+        for (const line of lines) {
+          const found = LATER.exec(line.trimEnd());
+          if (found) later?.(found[1]);
+        }
+        if (pending.length > 8192) pending = '';
+        return;
+      }
       for (const line of lines) {
         const found = READY.exec(line);
         if (found) {

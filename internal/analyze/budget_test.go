@@ -97,6 +97,49 @@ func TestSymbolBudget(t *testing.T) {
 	}
 }
 
+// A budget the whole project fits in cuts nothing, however unevenly its symbols are
+// spread; one it does not fit in cuts the largest file and leaves the small ones
+// whole, and the warning counts what is on the map.
+//
+// Verifies: REQ-LANG-035
+func TestSymbolBudgetCutsTheLargestFiles(t *testing.T) {
+	root := t.TempDir()
+	files := manyGoFiles(10, 1)
+	var big strings.Builder
+	big.WriteString("package p0\n\n")
+	for j := range 90 {
+		fmt.Fprintf(&big, "func Big%d() {}\n", j)
+	}
+	files["p0/f0.go"] = big.String()
+	writeProject(t, root, files)
+	plugins := []lang.Plugin{golang.Plugin{}}
+
+	g, _, err := Run(context.Background(), root, Options{Plugins: plugins, MaxSymbols: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := count(g, graph.KindSymbol); n != 99 || g.Partial != nil {
+		t.Errorf("%d symbols, partial %+v: want all 99 and nothing partial", n, g.Partial)
+	}
+
+	g, _, err = Run(context.Background(), root, Options{Plugins: plugins, MaxSymbols: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := symbolsOf(g)
+	if got["p0/f0.go"] != 41 || len(got) != 10 {
+		t.Errorf("symbols by file %v: want the big file cut to 41 and the nine others whole", got)
+	}
+	for f, n := range got {
+		if f != "p0/f0.go" && n != 1 {
+			t.Errorf("%s kept %d symbols, want its one", f, n)
+		}
+	}
+	if !warned(g, "50 symbols are on the map") || g.Partial.Symbols != 49 {
+		t.Errorf("partial %+v: want 50 on the map and 49 more counted", g.Partial)
+	}
+}
+
 // A project larger than the scan's budgets is analyzed as far as they go: the graph
 // is whole for what it holds, and each directory carries the count of what was left
 // out of it.

@@ -29,7 +29,11 @@ listed with, and the files not measured or not parsed **shall** be counted
 **shall not** remove from the extraction cache the entries of the files it did
 not reach; a run short only of symbols **shall** prune it as a whole run does.
 Under `--watch`, a re-analysis the time limit or the memory guard stopped
-**shall not** replace a map they did not stop. Cancellation of the run itself
+**shall** replace the map shown only when it is missing no more of the project
+(files left out, directories not entered, files not read); otherwise the system
+**shall** keep the map, tell the browser why (REQ-MAP-067) and log it as
+`warning: map not updated:`, and **shall** watch the directories the
+re-analysis found. Cancellation of the run itself
 (Ctrl+C) **shall** remain an error.
 
 ## Rationale
@@ -48,8 +52,12 @@ honest about where the missing files are.
    canceled context gives an error.
 3. A scan stopped part way keeps every file it listed, with its size, and
    counts the ones not measured.
-4. After a run cut short by the file budget that parsed a change, a whole run
+4. Under `--watch`, a stopped re-analysis does not replace a whole map, and
+   the server's status says the map was not updated; a whole one replaces it
+   and clears the status. A stopped one replaces a stopped map it is no worse
+   than, and not one it is worse than.
+5. After a run cut short by the file budget that parsed a change, a whole run
    finds every file in the cache; after a run short only of symbols, an entry
    it did not use is gone.
-5. A synthetic project well beyond the budgets, under a 256 MiB memory limit,
+6. A synthetic project well beyond the budgets, under a 256 MiB memory limit,
    gives a partial graph within its budgets and with warnings.

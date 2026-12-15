@@ -2,6 +2,7 @@ package guard
 
 import (
 	"context"
+	"runtime"
 	"runtime/metrics"
 	"time"
 )
@@ -19,27 +20,44 @@ const HeapShare = 0.5
 // watches nothing, which is what a run without a limit gets.
 type Heap struct {
 	threshold uint64
+	allowance uint64
 	read      func() uint64
 }
 
 // NewHeap watches the live heap against limit, reading it with read (LiveHeap where
-// nil): what is live now is the baseline, and the analysis may add HeapShare of what
-// is left between it and limit. nil when limit is 0.
+// nil): what is live now is the baseline, and the analysis may add allowance to it -
+// or, when allowance is 0, HeapShare of what is left between the baseline and limit.
+// A garbage collection first makes the baseline what is live now rather than at the
+// last collection. nil when limit is 0.
+//
+// A --watch re-analysis passes the first analysis's allowance: the map it replaces is
+// in its baseline and is freed once it is replaced, and measured from what is left it
+// would get less room than the analysis that made that map, and stop on a worse cut.
 //
 // Implements: REQ-LANG-037
-func NewHeap(limit int64, read func() uint64) *Heap {
+func NewHeap(limit int64, allowance uint64, read func() uint64) *Heap {
 	if limit <= 0 {
 		return nil
 	}
 	if read == nil {
 		read = LiveHeap
 	}
+	runtime.GC()
 	baseline := read()
-	headroom := uint64(0)
-	if uint64(limit) > baseline {
-		headroom = uint64(limit) - baseline
+	if allowance == 0 {
+		if uint64(limit) > baseline {
+			allowance = uint64(float64(uint64(limit)-baseline) * HeapShare)
+		}
 	}
-	return &Heap{threshold: baseline + uint64(float64(headroom)*HeapShare), read: read}
+	return &Heap{threshold: baseline + allowance, allowance: allowance, read: read}
+}
+
+// Allowance is how much the analysis may add to the live heap; 0 for a nil Heap.
+func (h *Heap) Allowance() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.allowance
 }
 
 // Check stops the analysis with ErrMemory when the live heap has passed the

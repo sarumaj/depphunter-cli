@@ -345,9 +345,10 @@ func mustStat(t *testing.T, p string) fs.FileInfo {
 	return info
 }
 
-// git's listing is held to the walk's rules: what a home directory keeps, other file
-// systems, and - among the files git does not track - the built-in ignore list. A
-// tracked vendor/ is the repository's own decision and is kept.
+// git's listing is held to the walk's rules: what a home directory keeps and other
+// file systems. The built-in ignore list is not: under git, .gitignore says what is
+// generated, so an untracked node_modules nothing ignores is listed, and a tracked
+// vendor/ is kept.
 //
 // Verifies: REQ-LANG-034
 func TestGitListingKeepsTheWalksRules(t *testing.T) {
@@ -383,16 +384,16 @@ func TestGitListingKeepsTheWalksRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"go/src/mine/mine.go", "src/a.go", "vendor/v/v.go"}
+	want := []string{"go/src/mine/mine.go", "node_modules/x/i.js", "src/a.go", "vendor/v/v.go"}
 	if _, ok := device(mustStat(t, root)); !ok {
-		want = []string{"go/src/mine/mine.go", "src/a.go", "src/mounted-file.go", "vendor/v/v.go"}
+		want = []string{"go/src/mine/mine.go", "node_modules/x/i.js", "src/a.go", "src/mounted-file.go", "vendor/v/v.go"}
 	}
 	if got := paths(r.Files); !reflect.DeepEqual(got, want) {
 		t.Errorf("files %v, want %v", got, want)
 	}
-	// .npm, .local and go/pkg (home), node_modules (built-in, untracked).
-	if r.Skipped.Ignored != 4 {
-		t.Errorf("skipped %+v, want 4 ignored directories", r.Skipped)
+	// .npm, .local and go/pkg.
+	if r.Skipped.Ignored != 3 {
+		t.Errorf("skipped %+v, want 3 ignored directories", r.Skipped)
 	}
 }
 
@@ -419,5 +420,69 @@ func TestGitListingIsCut(t *testing.T) {
 	}
 	if !slices.Contains(r.Limits, "listing") || r.Listed != 2*gitListingFactor || len(r.Files) != 2 {
 		t.Errorf("limits %v, listed %d, %d files: want the listing cut at %d and 2 files", r.Limits, r.Listed, len(r.Files), 2*gitListingFactor)
+	}
+}
+
+// A new, untracked file in a package that happens to be named build/, bin/ or
+// target/ is source: under git, only .gitignore says otherwise.
+//
+// Verifies: REQ-LANG-017, REQ-LANG-034
+func TestGitListsUntrackedSourceInBuiltInNames(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"internal/build/a.go": "package build\n", "cmd/bin/x.go": "package main\n",
+		"internal/build/b.go": "package build\n", "cmd/bin/y.go": "package main\n",
+		"internal/target/new.go": "package target\n", "out/gen.go": "package out\n",
+		".gitignore": "out/\n",
+	})
+	git := func(arguments ...string) {
+		t.Helper()
+		base := []string{"-C", root, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}
+		if out, err := exec.Command("git", append(base, arguments...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", arguments, err, out)
+		}
+	}
+	git("init", "-q")
+	git("add", "internal/build/a.go", "cmd/bin/x.go")
+	git("commit", "-q", "-m", "x")
+	r, err := Run(context.Background(), root, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{".gitignore", "cmd/bin/x.go", "cmd/bin/y.go", "internal/build/a.go", "internal/build/b.go", "internal/target/new.go"}
+	if got := paths(r.Files); !reflect.DeepEqual(got, want) {
+		t.Errorf("files %v, want %v", got, want)
+	}
+}
+
+// Only the untracked listing is cut: the index is read whole, so the budgets still
+// choose the shallowest tracked files however many there are.
+//
+// Verifies: REQ-LANG-035
+func TestGitCutsOnlyTheUntrackedListing(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	files := map[string]string{"z.go": "package z\n"}
+	for i := range 20 {
+		files[fmt.Sprintf("a/f%02d.go", i)] = "package a\n"
+	}
+	writeTree(t, root, files)
+	for _, arguments := range [][]string{{"init", "-q"}, {"add", "."}} {
+		if out, err := exec.Command("git", append([]string{"-C", root}, arguments...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", arguments, err, out)
+		}
+	}
+	r, err := Run(context.Background(), root, Options{MaxFiles: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// In git's path order z.go comes last, past the cut a cut of the index would make.
+	if got := paths(r.Files); !reflect.DeepEqual(got, []string{"a/f00.go", "z.go"}) || slices.Contains(r.Limits, "listing") {
+		t.Errorf("files %v, limits %v: want z.go first by depth and no listing cut", got, r.Limits)
 	}
 }

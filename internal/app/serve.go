@@ -14,7 +14,6 @@ import (
 
 	"github.com/cli/browser"
 
-	"github.com/sarumaj/depphunter-cli/internal/analyze"
 	"github.com/sarumaj/depphunter-cli/internal/editor"
 	"github.com/sarumaj/depphunter-cli/internal/findings"
 	"github.com/sarumaj/depphunter-cli/internal/graph"
@@ -119,29 +118,34 @@ func (a *app) startWatch(ctx context.Context, mapServer *server.Server, g *graph
 func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync func(*graph.Graph), l *loaders) {
 	start := time.Now()
 	a.options.Trace = a.newReport()
-	g, stats, err := analyze.Run(ctx, a.settings.Root, a.options)
+	// The first analysis's room on the heap, not what is left beside the map this
+	// one replaces (guard.NewHeap).
+	options := a.options
+	options.HeapAllowance = a.allowance
+	g, stats, err := a.run(ctx, a.settings.Root, options)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("re-analysis failed: %v", err)
 		}
 		return
 	}
-	// A map the time limit or the memory guard cut short is not put in place of one
-	// they did not: the next change analyzes again, and until then the reader keeps
-	// the whole map rather than one that has lost most of its imports and symbols.
+	// New directories are watched whether or not this analysis is shown: the next
+	// change in one of them is what may bring a better one.
+	resync(g)
+	a.warnPartial(g, stats, false)
 	// Implements: REQ-LANG-036
-	if stoppedShort(g) && !stoppedShort(a.shown) {
-		log.Printf("warning: the re-analysis stopped short (%s); the map keeps the previous analysis", g.Partial.Stopped)
-		a.warnPartial(g, stats, false)
+	if reason := notBetter(a.shown, g); reason != "" {
+		message := "map not updated: " + reason
+		log.Printf("warning: %s", message)
+		mapServer.SetStatus(message)
 		return
 	}
-	a.warnPartial(g, stats, false)
+	mapServer.SetStatus("")
 	mapServer.SetResolution(stats.Resolution)
 	if err := a.cache.Save(); err != nil {
 		log.Printf("cache not saved: %v", err)
 	}
 	a.shown = g
-	resync(g)
 	changed, err := mapServer.Update(g, stats.ParsedFiles)
 	if err != nil {
 		log.Printf("update failed: %v", err)
@@ -154,10 +158,32 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 	a.runLoaders(l, g, changed)
 }
 
-// stoppedShort reports whether g is an analysis the time limit or the memory guard
-// stopped before it was done.
-func stoppedShort(g *graph.Graph) bool {
-	return g != nil && g.Partial != nil && g.Partial.Stopped != ""
+// notBetter says why next, an analysis the time limit or the memory guard stopped,
+// should not replace shown: it is missing more than shown is (files left out,
+// directories not entered, files not measured or parsed). "" when it should: it was
+// not stopped - what the budgets leave out is the same from one run to the next, and
+// a change of it is the project's - or it is missing no more. A map is never swapped
+// for one a stop made worse, and a stopped one is replaced by one no worse.
+//
+// Implements: REQ-LANG-036
+func notBetter(shown, next *graph.Graph) string {
+	if next.Partial == nil || next.Partial.Stopped == "" || shown == nil {
+		return ""
+	}
+	if missing(next) <= missing(shown) {
+		return ""
+	}
+	return fmt.Sprintf("the re-analysis stopped at its %s limit with %d files and directories missing, more than the %d of the map shown",
+		next.Partial.Stopped, missing(next), missing(shown))
+}
+
+// missing is what g lacks of the project: files left out, directories not entered,
+// and files on it that were not measured or parsed.
+func missing(g *graph.Graph) int {
+	if g.Partial == nil {
+		return 0
+	}
+	return g.Partial.Files + g.Partial.Directories + g.Partial.Unread
 }
 
 // watchDirectories lists the directories holding analyzed files: ignored trees are not watched.

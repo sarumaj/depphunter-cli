@@ -75,7 +75,7 @@ func TestMemoryLimit(t *testing.T) {
 // Verifies: REQ-LANG-037
 func TestHeapStopsAtItsShareOfTheLimit(t *testing.T) {
 	var live uint64
-	h := NewHeap(1000, func() uint64 { return live })
+	h := NewHeap(1000, 0, func() uint64 { return live })
 	ctx, stop := context.WithCancelCause(context.Background())
 	defer stop(nil)
 
@@ -99,7 +99,7 @@ func TestHeapStopsAtItsShareOfTheLimit(t *testing.T) {
 	}
 
 	// No limit, no guard.
-	if NewHeap(0, nil) != nil || (*Heap)(nil).Check(stop) {
+	if NewHeap(0, 0, nil) != nil || (*Heap)(nil).Check(stop) {
 		t.Error("a run without a memory limit is guarded")
 	}
 }
@@ -110,7 +110,7 @@ func TestHeapStopsAtItsShareOfTheLimit(t *testing.T) {
 // Verifies: REQ-LANG-037
 func TestHeapCountsFromItsBaseline(t *testing.T) {
 	live := uint64(400)
-	h := NewHeap(1000, func() uint64 { return live })
+	h := NewHeap(1000, 0, func() uint64 { return live })
 	ctx, stop := context.WithCancelCause(context.Background())
 	defer stop(nil)
 	live = 700 // 400 + half of the 600 left
@@ -120,6 +120,26 @@ func TestHeapCountsFromItsBaseline(t *testing.T) {
 	live = 701
 	if !h.Check(stop) || !errors.Is(context.Cause(ctx), ErrMemory) {
 		t.Fatal("not stopped past the baseline plus half the headroom")
+	}
+}
+
+// A re-analysis given the first analysis's allowance may add that much to whatever
+// is live, the map it replaces included.
+//
+// Verifies: REQ-LANG-037
+func TestHeapWithAnAllowance(t *testing.T) {
+	live := uint64(600)
+	h := NewHeap(1000, 300, func() uint64 { return live })
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	if live = 900; h.Check(stop) {
+		t.Fatal("stopped within the allowance")
+	}
+	if live = 901; !h.Check(stop) || ctx.Err() == nil {
+		t.Fatal("not stopped past the allowance")
+	}
+	if h.Allowance() != 300 || NewHeap(1000, 0, func() uint64 { return 400 }).Allowance() != 300 {
+		t.Error("allowance not kept, or not derived from the headroom")
 	}
 }
 
