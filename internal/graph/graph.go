@@ -119,6 +119,14 @@ type Node struct {
 	// Implements: REQ-MOD-014
 	Page       string `json:"page,omitempty"`
 	Repository string `json:"repository,omitempty"`
+	// Omitted is how many files of a directory a budget of the analysis left out
+	// (--max-files and the others), and OmittedDirectories how many of its
+	// subdirectories it did not enter, whose files are not counted. What was left out
+	// of a directory not on the map is counted on the nearest one that is.
+	//
+	// Implements: REQ-LANG-036
+	Omitted            int `json:"omitted,omitempty"`
+	OmittedDirectories int `json:"omittedDirs,omitempty"`
 }
 
 // Implements: REQ-MOD-006
@@ -135,6 +143,31 @@ type Graph struct {
 	GeneratedAt time.Time `json:"generatedAt"`
 	Nodes       []*Node   `json:"nodes"`
 	Edges       []*Edge   `json:"edges"`
+	// Partial says what the analysis left out to stay within its budgets; absent when
+	// it left out nothing.
+	Partial *PartialAnalysis `json:"partial,omitempty"`
+}
+
+// PartialAnalysis is what an analysis left out to stay within its budgets, which the map
+// shows as a banner and the log as warnings.
+//
+// Implements: REQ-LANG-036
+type PartialAnalysis struct {
+	// Warnings say, one sentence each, which budget was reached and what it cost.
+	Warnings []string `json:"warnings"`
+	// Files and Directories are what the scan left out: files listed but not
+	// analyzed, and directories not entered. Symbols are symbols found but not put
+	// on the graph (--max-symbols).
+	Files       int `json:"files,omitempty"`
+	Directories int `json:"directories,omitempty"`
+	Symbols     int `json:"symbols,omitempty"`
+	// Unread is how many files on the graph were not measured or not parsed because
+	// the analysis was stopped (Stopped): they are drawn from their size, with no
+	// imports or symbols.
+	Unread int `json:"unread,omitempty"`
+	// Stopped is "time" or "memory" when the analysis was cut short by its time
+	// limit or by the memory guard.
+	Stopped string `json:"stopped,omitempty"`
 }
 
 // Of yields the graph's nodes of one kind, in the graph's order.

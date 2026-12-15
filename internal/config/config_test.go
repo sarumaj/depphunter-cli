@@ -805,3 +805,37 @@ func TestProjectFileLinkedOutOfTheRepositoryIsNotRead(t *testing.T) {
 		t.Errorf("exclude = %v: a link within the repository was not followed", config.Exclude)
 	}
 }
+
+// The budgets have defaults, are set by flag, environment or the user's own file,
+// and are not a repository's to raise.
+//
+// Verifies: REQ-LANG-035, REQ-LANG-037, REQ-CFG-018
+func TestBudgetSettings(t *testing.T) {
+	root, user := t.TempDir(), t.TempDir()
+	config, err := load(t, []string{root}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.MaxFiles != 100_000 || config.MaxDirectories != 50_000 || config.MaxBytes != 1<<30 ||
+		config.MaxSymbols != 1_000_000 || config.MaxTime != 5*time.Minute || config.MaxMemory != 0 {
+		t.Errorf("defaults: %+v", config)
+	}
+
+	write(t, filepath.Join(user, "config.yaml"), "max_files: 500000\nmax_time: 20m\n")
+	write(t, filepath.Join(root, ProjectFile), "max_files: 0\nmax_symbols: 0\nmax_memory: -1\n")
+	config, err = load(t, []string{"--max-dirs", "7", "--max-memory", "2147483648", root},
+		map[string]string{"DEPPHUNTER_MAX_BYTES": "1024"}, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.MaxFiles != 500_000 || config.MaxTime != 20*time.Minute || config.MaxDirectories != 7 ||
+		config.MaxBytes != 1024 || config.MaxSymbols != 1_000_000 || config.MaxMemory != 2<<30 {
+		t.Errorf("layered: %+v", config)
+	}
+
+	for _, arguments := range [][]string{{"--max-files", "-1"}, {"--max-time", "-1s"}, {"--max-memory", "-2"}} {
+		if _, err := load(t, append(arguments, root), nil, ""); err == nil {
+			t.Errorf("%v accepted", arguments)
+		}
+	}
+}

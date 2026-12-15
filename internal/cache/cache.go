@@ -99,6 +99,22 @@ func (c *Cache) EndRun() {
 	c.done = true
 }
 
+// KeepAll marks every entry as used by the current run, so that neither the next
+// run nor Save drops what this one did not reach: a run a budget cut short says
+// nothing about which files are gone.
+//
+// Implements: REQ-LANG-036
+func (c *Cache) KeepAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.entries {
+		c.seen[k] = true
+	}
+}
+
 func (c *Cache) Get(key string) (*lang.Extraction, bool) {
 	if c == nil {
 		return nil, false

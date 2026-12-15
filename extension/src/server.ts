@@ -52,9 +52,16 @@ const FRAME_ORIGINS = ['vscode-webview:', 'vscode-file:', 'https://*.vscode-cdn.
 // Implements: REQ-EXT-023
 const READY = /\bserving at (\S+)/;
 
+// A line of the server's log that warns: the root is a home directory, or a budget
+// of the analysis left part of the tree off the map (--max-files and the others).
+// Implements: REQ-EXT-039
+const WARNING = /\bwarning: (.+)$/;
+
 export interface Running {
   readonly url: string;
   readonly child: ChildProcess;
+  /** What the server warned of before it was serving, one sentence each. */
+  readonly warnings: readonly string[];
 }
 
 export class StartError extends Error {
@@ -100,6 +107,7 @@ export function start(root: string, home: string | undefined, log: vscode.Output
     // The server logs a line at a time; only whole lines are looked at, so a line
     // split across two reads is not missed and half a line is not matched twice.
     let pending = '';
+    const warnings: string[] = [];
     const read = (chunk: Buffer) => {
       const text = chunk.toString();
       log.append(text);
@@ -110,9 +118,11 @@ export function start(root: string, home: string | undefined, log: vscode.Output
       for (const line of lines) {
         const found = READY.exec(line);
         if (found) {
-          stop(() => resolve({ url: found[1], child }));
+          stop(() => resolve({ url: found[1], child, warnings }));
           return;
         }
+        const warned = WARNING.exec(line.trimEnd());
+        if (warned) warnings.push(warned[1]);
       }
       if (pending.length > 8192) pending = ''; // not a line; nothing to wait for
     };

@@ -284,6 +284,16 @@ describe('the numbers for a node with no source', () => {
     assert.deepEqual(mix, ['Go 81%', 'YAML 19%']);
   });
 
+  // Verifies: REQ-MAP-067
+  it('counts what a budget of the analysis left out of a directory', () => {
+    const n = model.byId.get('d:internal/lang');
+    Object.assign(n, { omitted: 1200, omittedDirs: 3 });
+    show('d:internal/lang');
+    assert.deepEqual(stats(), {
+      files: '4', lines: '520', 'sub-directories': '1', 'more files not analyzed': '1,200', 'directories not entered': '3',
+    });
+  });
+
   // Verifies: REQ-MAP-030
   it('gives a package its version, importers, ecosystem and index', () => {
     show('p:npm:a');

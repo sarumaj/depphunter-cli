@@ -11,7 +11,7 @@ import { describe, it } from 'node:test';
 
 import './stub.mjs';
 
-const { buildModel, bulk, unread, fileSize } = await import('../static/core/model.js');
+const { buildModel, bulk, unread, fileSize, partialNotes } = await import('../static/core/model.js');
 
 /** A file node as the graph document carries one. */
 const file = (name, extra) => ({ id: `f:${name}`, kind: 'file', name, path: name, parent: 'd:.', ...extra });
@@ -70,5 +70,30 @@ describe('how big a file is', () => {
     // Ten and over loses the decimal, which nobody was reading anyway.
     assert.equal(fileSize(42_000_000), '42 MB');
     assert.equal(fileSize(3_000_000_000), '3.0 GB');
+  });
+});
+
+// Verifies: REQ-MAP-067
+describe('what a budget of the analysis left out', () => {
+  it('is one sentence per warning, for the banner', () => {
+    assert.deepEqual(partialNotes({ warnings: ['the scan stopped at 10 files (--max-files): 3 files and 1 directories were left out', 'done.'] }),
+      ['The scan stopped at 10 files (--max-files): 3 files and 1 directories were left out.', 'Done.']);
+  });
+  it('is nothing when the analysis left out nothing', () => {
+    assert.deepEqual(partialNotes(undefined), []);
+    assert.deepEqual(partialNotes({ warnings: [] }), []);
+  });
+  it('is carried on the directories of the model', () => {
+    const model = buildModel({
+      root: 'r', nodes: [
+        { id: 'd:.', kind: 'dir', name: 'r', path: '.' },
+        { id: 'd:a', kind: 'dir', name: 'a', path: 'a', parent: 'd:.', omitted: 12, omittedDirs: 2 },
+        { id: 'f:a/x.go', kind: 'file', name: 'x.go', path: 'a/x.go', parent: 'd:a', loc: 3 },
+      ], edges: [],
+    });
+    const a = model.byId.get('d:a');
+    assert.equal(a.omitted, 12);
+    assert.equal(a.omittedDirs, 2);
+    assert.equal(a.fileCount, 1, 'what was left out is not counted as files on the map');
   });
 });

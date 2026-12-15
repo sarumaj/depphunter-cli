@@ -1,4 +1,4 @@
-import { buildModel, focusArcs, expandToLevel, toggles as togglesIn, isWithin, setReferences, unread, fileSize } from './core/model.js';
+import { buildModel, focusArcs, expandToLevel, toggles as togglesIn, isWithin, setReferences, unread, fileSize, partialNotes } from './core/model.js';
 import { Fires, MOST } from './hunt/fires.js';
 import { Flames } from './hunt/flames.js';
 import { layout, representative } from './map/layout.js';
@@ -685,6 +685,26 @@ function setModel(graph, version) {
     state.selected = state.selected ? model.byId.get(state.selected.id) || null : null;
   }
   state.vis = computeVisibility(model, state.filters);
+  showPartial(graph.partial);
+}
+
+// The banner over the map that says what a budget of the analysis left out: the map
+// is then of part of the tree, and nothing else on it would say so. Dismissed, it
+// stays away until a graph says something else.
+// Implements: REQ-MAP-067
+let partialShown = '';
+function showPartial(partial) {
+  const notes = partialNotes(partial);
+  const banner = $('partial');
+  if (!banner) return;
+  const text = notes.join(' ');
+  if (text === partialShown) return;
+  partialShown = text;
+  banner.hidden = !notes.length;
+  $('partial-text').replaceChildren(
+    h('strong', {}, 'Part of the tree is shown. '),
+    ...notes.map(n => h('span', {}, n + ' ')),
+    h('span', { class: 'hint' }, 'A directory\'s panel counts what was left out of it; raise the limit named to see more.'));
 }
 
 // ---------------------------------------------------------------- live updates
@@ -1705,6 +1725,7 @@ function bindControls() {
   map.addEventListener('contextmenu', e => e.preventDefault());
 
   $('expand-level').onclick = () => setLevel(state.level + 1);
+  $('partial-close').onclick = () => { $('partial').hidden = true; };
   $('collapse-level').onclick = () => setLevel(state.level - 1);
   $('fit').onclick = () => scene.fit(L.bounds);
   $('walk').onclick = () => setWalking(!walker.active);
