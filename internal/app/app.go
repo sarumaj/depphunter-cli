@@ -93,6 +93,12 @@ func Run(ctx context.Context, settings config.Config) error {
 // options that depend on nothing but the settings.
 func newApp(settings config.Config) *app {
 	a := &app{settings: settings, run: analyze.Run}
+	// The memory limit first: decoding a large cache is the first big allocation of
+	// the run, and the runtime should know the limit by then. What the cache holds is
+	// then in the analysis's baseline (guard.NewHeap).
+	// Implements: REQ-LANG-037
+	memory := guard.MemoryLimit(settings.MaxMemory, guard.System())
+	memory.Apply()
 	if settings.Cache {
 		if d, err := os.UserCacheDir(); err == nil {
 			a.cacheDirectory = filepath.Join(d, "depphunter")
@@ -100,9 +106,6 @@ func newApp(settings config.Config) *app {
 		}
 	}
 	home, _ := os.UserHomeDir()
-	// Implements: REQ-LANG-037
-	memory := guard.MemoryLimit(settings.MaxMemory, guard.System())
-	memory.Apply()
 	a.options = analyze.Options{
 		Scan: scan.Options{
 			Exclude: settings.Exclude, MaxFileSize: settings.MaxFileSize, Home: home,

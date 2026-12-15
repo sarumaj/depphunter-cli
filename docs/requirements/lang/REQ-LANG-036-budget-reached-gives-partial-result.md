@@ -29,8 +29,9 @@ listed with, and the files not measured or not parsed **shall** be counted
 **shall not** remove from the extraction cache the entries of the files it did
 not reach; a run short only of symbols **shall** prune it as a whole run does.
 Under `--watch`, a re-analysis the time limit or the memory guard stopped
-**shall** replace the map shown when the project's files changed since it, or
-when it has read at least as large a share of the files listed and left out;
+**shall** replace the map shown when the project's files changed since it, when
+it read every file whose size changed since it, or when it has read at least as
+large a share of the files listed and left out;
 otherwise the system **shall** keep the map, tell the browser why (REQ-MAP-067)
 and log it as `warning: map not updated:` once for as long as the reason stays
 the same, and **shall** watch the directories the re-analysis found. A map

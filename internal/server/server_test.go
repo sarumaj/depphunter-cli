@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -489,7 +490,7 @@ func TestEmbedStillRefusesAWriteWithoutTheRequestHeader(t *testing.T) {
 // newSnapshot). That makes it possible to add a field to graph.Graph and quietly stop
 // serving it, which is what this is here to catch.
 //
-// Verifies: REQ-SRV-002
+// Verifies: REQ-SRV-002, REQ-LANG-037
 func TestServedGraphMatchesTheDocument(t *testing.T) {
 	g := &graph.Graph{
 		Root:        "repo",
@@ -501,6 +502,8 @@ func TestServedGraphMatchesTheDocument(t *testing.T) {
 		},
 		Edges: []*graph.Edge{{From: "f:a.go", To: "p:go:example.com/x", Kind: graph.EdgeImport, Line: 3}},
 	}
+	// What the analysis left out is served too: the banner reads it from here.
+	g.Partial = &graph.PartialAnalysis{Warnings: []string{"left out"}, Files: 3, Stopped: "memory"}
 	snapshot, err := newSnapshot(g, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -509,8 +512,23 @@ func TestServedGraphMatchesTheDocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(snapshot.json) != string(want) {
-		t.Errorf("the served document is not the graph:\n got %s\nwant %s", snapshot.json, want)
+	zr, err := gzip.NewReader(bytes.NewReader(snapshot.gzipped))
+	if err != nil {
+		t.Fatal(err)
+	}
+	served, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(served) != string(want) {
+		t.Errorf("the served document is not the graph:\n got %s\nwant %s", served, want)
+	}
+	// Kept gzipped only, it is decompressed for a client that does not take gzip.
+	recorder := httptest.NewRecorder()
+	(&encoded{gzipped: snapshot.gzipped, etag: snapshot.etag, contentType: "application/json"}).
+		serve(recorder, httptest.NewRequest("GET", "/api/graph", nil))
+	if recorder.Body.String() != string(want) || recorder.Header().Get("Content-Encoding") != "" {
+		t.Errorf("served plain: %q %s", recorder.Header().Get("Content-Encoding"), recorder.Body.String())
 	}
 
 	// And the fingerprint is of what the map is of, not of when it was made: the same

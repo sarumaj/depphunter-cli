@@ -134,7 +134,11 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 	resync(g)
 	a.warnPartial(g, stats, false)
 	// Implements: REQ-LANG-036
-	if reason := notBetter(a.shown, g); reason != "" {
+	read := make(map[string]bool, len(stats.ReadFiles))
+	for _, p := range stats.ReadFiles {
+		read[p] = true
+	}
+	if reason := notBetter(a.shown, g, read, stats.NoRoom); reason != "" {
 		a.setStatus(mapServer, "map not updated: "+reason)
 		return
 	}
@@ -171,18 +175,44 @@ func (a *app) setStatus(mapServer *server.Server, message string) {
 // should not replace shown, or "" when it should. It should when it was not stopped -
 // what the budgets leave out is the project's to change - when the project's files
 // changed, since a map of files that are gone is worse than any cut of the ones that
-// are there, or when it covers at least as much of the project as shown does. The
-// reason is worded the same each time, so that it is told once, not on every save.
+// are there, when it read every file whose size changed since shown (read: the files
+// it parsed or took from the cache), so that an edit is never kept off the map by a
+// cut that happens to read less of what did not change, or when it covers at least
+// as much of the project as shown does. noRoom says the re-analysis had no room at
+// all beside the map shown. The reason is worded the same each time, so that it is
+// told once, not on every save.
 //
 // Implements: REQ-LANG-036
-func notBetter(shown, next *graph.Graph) string {
+func notBetter(shown, next *graph.Graph, read map[string]bool, noRoom bool) string {
 	if next.Partial == nil || next.Partial.Stopped == "" || shown == nil {
 		return ""
 	}
-	if filesChanged(shown, next) || coverage(next) >= coverage(shown) {
+	if filesChanged(shown, next) || editsRead(shown, next, read) || coverage(next) >= coverage(shown) {
 		return ""
 	}
+	if noRoom {
+		return "the map shown leaves no room under the memory limit for a re-analysis"
+	}
 	return fmt.Sprintf("the re-analysis stopped at its %s limit and covers less of the project than the map shown", next.Partial.Stopped)
+}
+
+// editsRead reports whether some file's size changed between shown and next, and next
+// read every such file.
+func editsRead(shown, next *graph.Graph, read map[string]bool) bool {
+	sizes := map[string]int64{}
+	for n := range shown.Of(graph.KindFile) {
+		sizes[n.Path] = n.Bytes
+	}
+	edited := false
+	for n := range next.Of(graph.KindFile) {
+		if size, ok := sizes[n.Path]; ok && size != n.Bytes {
+			if !read[n.Path] {
+				return false
+			}
+			edited = true
+		}
+	}
+	return edited
 }
 
 // coverage is the share of the project g has read: the files on it that were read
