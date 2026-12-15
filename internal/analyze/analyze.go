@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,8 +104,13 @@ type Stats struct {
 	Resolution *trace.Report
 }
 
-// heapLive reads the live heap for the memory guard; tests replace it.
-var heapLive = guard.LiveHeap
+// heapLive reads the live heap for the memory guard, and watchEvery is how often the
+// guard reads it while a stage runs (it also reads it between stages); tests replace
+// both.
+var (
+	heapLive   = guard.LiveHeap
+	watchEvery = 50 * time.Millisecond
+)
 
 // Run analyzes the project at root. A budget it reaches (Options, scan.Options)
 // leaves it with less to show, never with an error: what it has by then is returned,
@@ -123,7 +129,7 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 		defer timer.Stop()
 	}
 	heap := guard.NewHeap(options.MemoryLimit, heapLive)
-	go heap.Watch(work, stop, 50*time.Millisecond)
+	go heap.Watch(work, stop, watchEvery)
 
 	scanned, err := scan.Run(work, root, options.Scan)
 	if ctx.Err() != nil {
@@ -138,7 +144,25 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 		t.Trace(options.Trace)
 	}
 	options.Cache.BeginRun()
+	if work.Err() != nil {
+		// Stopped already: there is nothing to attribute to an index, and finding the
+		// indexes reads the repository's configuration files, which takes long on
+		// the large tree a stop is most likely on.
+		options.Indexes = nil
+	}
 	b := newBuilder(root, files, options)
+	// The symbol budget is shared over every file a plugin claims, whichever plugin
+	// it is (fileResult); and after a stop, what was claimed but never parsed is
+	// counted.
+	claimed := 0
+	for _, p := range options.Plugins {
+		for _, f := range lang.Claimed(p, files) {
+			if lang.Readable(f) {
+				claimed++
+			}
+		}
+	}
+	b.symbolFiles = claimed
 	counts := &counts{}
 	for _, p := range options.Plugins {
 		if heap.Check(stop) || work.Err() != nil {
@@ -156,13 +180,14 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 	cause := context.Cause(work)
 	b.relocate(options.Registry)
 	b.link()
-	b.partial(scanned, cause, options)
 	stats.Parsed, stats.Cached, stats.ParsedFiles = int(counts.parsed.Load()), int(counts.cached.Load()), counts.files
+	b.partial(scanned, cause, options, max(0, claimed-stats.Parsed-stats.Cached))
 	options.Trace.Summarize(b.g)
 	options.Trace.Finish()
-	if b.g.Partial != nil {
+	if p := b.g.Partial; p != nil && (len(scanned.Limits) > 0 || p.Stopped != "") {
 		// What this run did not reach is still the project's: its cache entries are
-		// kept for the next run rather than pruned as unused.
+		// kept for the next run rather than pruned as unused. A run short of symbols
+		// only parsed every file, and prunes as a whole run does.
 		options.Cache.KeepAll()
 	}
 	options.Cache.EndRun()
@@ -174,7 +199,7 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 // stopped early, nil when it was not.
 //
 // Implements: REQ-LANG-036
-func (b *builder) partial(scanned *scan.Result, cause error, options Options) {
+func (b *builder) partial(scanned *scan.Result, cause error, options Options, unparsed int) {
 	p := &graph.PartialAnalysis{Symbols: b.droppedSymbols}
 	for directory, n := range scanned.Omitted {
 		b.nearest(directory).Omitted += n
@@ -193,21 +218,39 @@ func (b *builder) partial(scanned *scan.Result, cause error, options Options) {
 			p.Warnings = append(p.Warnings, fmt.Sprintf("the scan entered at most %d directories (--max-dirs): %s", o.MaxDirectories, left))
 		case "bytes":
 			p.Warnings = append(p.Warnings, fmt.Sprintf("the scan stopped at %s of files to read (--max-bytes): %s", guard.Bytes(o.MaxBytes), left))
+		case "listing":
+			p.Warnings = append(p.Warnings, fmt.Sprintf("git listed more than %d files (4 times --max-files): the rest of its listing was not read", scanned.Listed))
 		}
 	}
 	if p.Symbols > 0 {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("only the first %d symbols are on the map (--max-symbols): %d more were found", options.MaxSymbols, p.Symbols))
+		p.Warnings = append(p.Warnings, fmt.Sprintf("only %d symbols are on the map (--max-symbols), shared over the files: %d more were found", options.MaxSymbols, p.Symbols))
 	}
+	var stopped string
 	switch {
 	case errors.Is(cause, guard.ErrTime):
 		p.Stopped = "time"
-		p.Warnings = append(p.Warnings, fmt.Sprintf("the analysis stopped at its time limit of %s (--max-time): what it had not read by then is missing", options.MaxTime))
+		stopped = fmt.Sprintf("the analysis stopped at its time limit of %s (--max-time)", options.MaxTime)
 	case errors.Is(cause, guard.ErrMemory):
 		p.Stopped = "memory"
-		p.Warnings = append(p.Warnings, fmt.Sprintf("the analysis stopped when it held half of its %s memory limit (--max-memory): what it had not read by then is missing", guard.Bytes(options.MemoryLimit)))
+		stopped = fmt.Sprintf("the analysis stopped when it had used half of the memory left under its %s limit (--max-memory)", guard.Bytes(options.MemoryLimit))
 	}
-	if p.Stopped != "" && len(scanned.Limits) == 0 && p.Files+p.Directories > 0 {
-		p.Warnings[len(p.Warnings)-1] += "; " + left
+	if stopped != "" {
+		// Implements: REQ-LANG-036
+		p.Unread = scanned.Unmeasured + unparsed
+		var what []string
+		if scanned.Unmeasured > 0 {
+			what = append(what, fmt.Sprintf("%d files were listed but not measured", scanned.Unmeasured))
+		}
+		if unparsed > 0 {
+			what = append(what, fmt.Sprintf("%d files were not parsed, so their imports and symbols are missing", unparsed))
+		}
+		if len(scanned.Limits) == 0 && p.Files+p.Directories > 0 {
+			what = append(what, left)
+		}
+		if len(what) == 0 {
+			what = append(what, "the dependencies of dependencies it had not resolved by then are missing")
+		}
+		p.Warnings = append(p.Warnings, stopped+": "+strings.Join(what, "; "))
 	}
 	if len(p.Warnings) > 0 {
 		b.g.Partial = p
@@ -313,6 +356,9 @@ func (b *builder) runPlugin(ctx context.Context, p lang.Plugin, root string, fil
 		if result := results[f.Path]; result != nil {
 			b.fileResult(f.Path, result, ecosystems)
 		}
+		if lang.Readable(f) {
+			b.symbolFiles--
+		}
 	}
 	// Only now, with every direct package of this plugin on the graph, is there
 	// something to walk out from.
@@ -415,8 +461,9 @@ type builder struct {
 	private  func(ecosystem, packageName string) bool
 	report   *trace.Report
 	// maxSymbols is Options.MaxSymbols; symbols counts the symbols on the graph and
-	// droppedSymbols those the budget kept off it.
-	maxSymbols, symbols, droppedSymbols int
+	// droppedSymbols those the budget kept off it; symbolFiles is how many claimed
+	// files are still to come, over which what is left of the budget is shared.
+	maxSymbols, symbols, droppedSymbols, symbolFiles int
 }
 
 // transitiveWorkers is how many packages are asked about at once. A lock file
@@ -546,9 +593,18 @@ func (b *builder) directory(p string) string {
 // Implements: REQ-MOD-002, REQ-MOD-003
 func (b *builder) fileResult(file string, result *lang.FileResult, ecosystems map[string]lang.Ecosystem) {
 	fileID := graph.FileID(file)
-	for _, s := range result.Symbols {
-		// Implements: REQ-LANG-035
-		if b.maxSymbols > 0 && b.symbols >= b.maxSymbols {
+	// Implements: REQ-LANG-035
+	share := len(result.Symbols)
+	if b.maxSymbols > 0 {
+		// What is left of the budget, shared evenly over the files still to come,
+		// whichever plugin claims them: a file that uses less of its share leaves
+		// it to the ones after it, and the last plugin's files get as much as the
+		// first's.
+		left := max(0, b.maxSymbols-b.symbols)
+		share = min(share, (left+max(1, b.symbolFiles)-1)/max(1, b.symbolFiles))
+	}
+	for i, s := range result.Symbols {
+		if i >= share {
 			b.droppedSymbols++
 			continue
 		}

@@ -53,6 +53,13 @@ func TestMemoryLimit(t *testing.T) {
 			"/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes": "1073741824\n",
 			"/sys/fs/cgroup/memory/docker/memory.limit_in_bytes":     "9223372036854771712\n",
 		}), Memory{3 << 28, "the cgroup's memory.max"}},
+		// v1 writes "none" as a number near the largest there is; on the process's own
+		// group it must not pass for a limit.
+		{"cgroup v1 none on the leaf", 0, machine(nil, 0, map[string]string{
+			"/proc/meminfo":     meminfo,
+			"/proc/self/cgroup": "4:memory:/user\n",
+			"/sys/fs/cgroup/memory/user/memory.limit_in_bytes": "9223372036854771712\n",
+		}), Memory{6 << 30, "the system's memory"}},
 		{"a cgroup larger than the machine", 0, machine(nil, 0, map[string]string{
 			"/proc/meminfo":                 meminfo,
 			"/proc/self/cgroup":             "0::/big\n",
@@ -98,6 +105,39 @@ func TestHeapStopsAtItsShareOfTheLimit(t *testing.T) {
 	}
 }
 
+// What was live before the analysis started - the map a re-analysis replaces - is
+// its baseline: the analysis may add half of what is left under the limit.
+//
+// Verifies: REQ-LANG-037
+func TestHeapCountsFromItsBaseline(t *testing.T) {
+	live := uint64(400)
+	h := NewHeap(1000, func() uint64 { return live })
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	live = 700 // 400 + half of the 600 left
+	if h.Check(stop) {
+		t.Fatal("stopped at the baseline plus half the headroom")
+	}
+	live = 701
+	if !h.Check(stop) || !errors.Is(context.Cause(ctx), ErrMemory) {
+		t.Fatal("not stopped past the baseline plus half the headroom")
+	}
+}
+
+// Verifies: REQ-LANG-037
+func TestApplySetsTheRuntimeLimit(t *testing.T) {
+	real := setMemoryLimit
+	t.Cleanup(func() { setMemoryLimit = real })
+	var set []int64
+	setMemoryLimit = func(n int64) int64 { set = append(set, n); return 0 }
+	Memory{Limit: 1 << 30, Source: "the system's memory"}.Apply()
+	Memory{Limit: 2 << 30, Source: "GOMEMLIMIT"}.Apply() // the runtime's already
+	Memory{}.Apply()                                     // none
+	if len(set) != 1 || set[0] != 1<<30 {
+		t.Errorf("set %v, want [%d]", set, 1<<30)
+	}
+}
+
 // Verifies: REQ-CLI-012
 func TestBroad(t *testing.T) {
 	home := t.TempDir()
@@ -115,6 +155,7 @@ func TestBroad(t *testing.T) {
 		{project, home, ""},
 		{filepath.VolumeName(home) + string(filepath.Separator), home, "the root of a file system"},
 		{project, "", ""},
+		{filepath.Dir(home), home, "a directory holding your home directory"},
 	} {
 		if got := Broad(c.root, c.home); got != c.want {
 			t.Errorf("Broad(%q, %q) = %q, want %q", c.root, c.home, got, c.want)

@@ -185,6 +185,13 @@ export interface PartialAnalysis {
   symbols?: number;
 
   /**
+   * Unread is how many files on the graph were not measured or not parsed because
+   * the analysis was stopped (Stopped): they are drawn from their size, with no
+   * imports or symbols.
+   */
+  unread?: number;
+
+  /**
    * Stopped is "time" or "memory" when the analysis was cut short by its time
    * limit or by the memory guard.
    */

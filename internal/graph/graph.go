@@ -161,6 +161,10 @@ type PartialAnalysis struct {
 	Files       int `json:"files,omitempty"`
 	Directories int `json:"directories,omitempty"`
 	Symbols     int `json:"symbols,omitempty"`
+	// Unread is how many files on the graph were not measured or not parsed because
+	// the analysis was stopped (Stopped): they are drawn from their size, with no
+	// imports or symbols.
+	Unread int `json:"unread,omitempty"`
 	// Stopped is "time" or "memory" when the analysis was cut short by its time
 	// limit or by the memory guard.
 	Stopped string `json:"stopped,omitempty"`

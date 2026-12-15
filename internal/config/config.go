@@ -194,7 +194,7 @@ func Default() Config {
 		MaxFiles:        100_000,
 		MaxDirectories:  50_000,
 		MaxBytes:        1 << 30,
-		MaxSymbols:      200_000,
+		MaxSymbols:      1_000_000,
 		MaxTime:         5 * time.Minute,
 		UI:              UI{Theme: "auto", ColorBy: "language", HeightScale: "sqrt", Style: "city"},
 	}

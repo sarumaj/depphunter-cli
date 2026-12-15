@@ -17,14 +17,15 @@ verification:
 The system **shall** set the Go runtime's soft memory limit to, in order of
 precedence: `--max-memory` in bytes; `GOMEMLIMIT` when set; three quarters of
 the smaller of the tightest memory limit of the process's cgroup and its
-ancestors (cgroup v2 `memory.max`, v1 `memory.limit_in_bytes`) and the
-machine's memory; or 4 GiB where none is known. `--max-memory -1` **shall** set
-no limit. While an analysis runs, the system **shall** watch the live heap
-and, when it exceeds half of the limit, **shall** stop the analysis and return
-what it has as a partial result (REQ-LANG-036), with a warning naming the limit
-and where it came from. Parallel work **shall** stay bounded: no stage runs
-more workers than there are CPUs (or a fixed number for network requests), and
-a directory is read in batches.
+ancestors (cgroup v2 `memory.max`, v1 `memory.limit_in_bytes`) and the machine's
+memory; or 4 GiB where none is known. `--max-memory -1` **shall** set no limit.
+While an analysis runs, the system **shall** watch the live heap and, when it
+has grown past what was live when the analysis started by more than half of what
+was then left under the limit, **shall** stop the analysis and return what it
+has as a partial result (REQ-LANG-036), with a warning naming the limit and
+where it came from. Parallel work **shall** stay bounded: no stage runs more
+workers than there are CPUs (or a fixed number for network requests), and a
+directory is read in batches.
 
 ## Rationale
 
@@ -33,7 +34,9 @@ heap grow until the kernel kills the process, with nothing written and nothing
 said. With one it collects harder as the limit nears, and the guard turns the
 remaining risk into a partial map. Half is left for what follows the analysis
 with the graph still held - encoding the JSON, compressing it and serving it -
-which measured about as much again as the graph.
+which measured about as much again as the graph. Under `--watch` the map being
+replaced is still live while the next analysis runs; measured from zero, it
+would stop the re-analysis early and swap a whole map for a partial one.
 
 ## Acceptance criteria
 
@@ -41,9 +44,13 @@ which measured about as much again as the graph.
    limit, a cgroup larger than the machine, and nothing at all each give the
    limit stated.
 2. The guard does not stop the analysis at half the limit, and stops it just
-   over half, between stages and by itself while one runs.
-3. An analysis whose heap is over half the limit stops before parsing and
-   gives a partial graph with every scanned file on it.
+   over half, between stages and by itself while one runs; with 400 of 1000
+   live at the start it stops past 700, not before.
+3. `Apply` hands the limit to the runtime, except one from `GOMEMLIMIT` and
+   none.
+4. An analysis whose heap grows over its share stops before parsing and gives
+   a partial graph with every scanned file on it; one whose heap was that size
+   before it started is not stopped.
 
 ## Notes
 

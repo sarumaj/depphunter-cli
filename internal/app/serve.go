@@ -42,6 +42,7 @@ func (a *app) serve(ctx context.Context, g *graph.Graph) error {
 	if a.settings.Editor == "" {
 		a.settings.Editor = editor.Detect(os.Getenv, exec.LookPath)
 	}
+	a.shown = g
 	s, err := a.startServer(ctx, g)
 	if err != nil {
 		return err
@@ -125,10 +126,21 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 		}
 		return
 	}
+	// A map the time limit or the memory guard cut short is not put in place of one
+	// they did not: the next change analyzes again, and until then the reader keeps
+	// the whole map rather than one that has lost most of its imports and symbols.
+	// Implements: REQ-LANG-036
+	if stoppedShort(g) && !stoppedShort(a.shown) {
+		log.Printf("warning: the re-analysis stopped short (%s); the map keeps the previous analysis", g.Partial.Stopped)
+		a.warnPartial(g, stats, false)
+		return
+	}
+	a.warnPartial(g, stats, false)
 	mapServer.SetResolution(stats.Resolution)
 	if err := a.cache.Save(); err != nil {
 		log.Printf("cache not saved: %v", err)
 	}
+	a.shown = g
 	resync(g)
 	changed, err := mapServer.Update(g, stats.ParsedFiles)
 	if err != nil {
@@ -140,6 +152,12 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 		explain(a.settings, stats.Resolution)
 	}
 	a.runLoaders(l, g, changed)
+}
+
+// stoppedShort reports whether g is an analysis the time limit or the memory guard
+// stopped before it was done.
+func stoppedShort(g *graph.Graph) bool {
+	return g != nil && g.Partial != nil && g.Partial.Stopped != ""
 }
 
 // watchDirectories lists the directories holding analyzed files: ignored trees are not watched.

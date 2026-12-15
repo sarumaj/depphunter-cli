@@ -71,13 +71,18 @@ type Result struct {
 	Omitted            map[string]int
 	OmittedDirectories map[string]int
 	// Limits names the budgets that were reached, in the order they were: "files",
-	// "directories", "bytes".
+	// "directories", "bytes", and "listing" when git's listing was cut at Listed
+	// paths (gitListingFactor) - what it did not list is not counted.
 	Limits []string
+	Listed int
+	// Unmeasured is how many of Files were listed but not measured before the scan
+	// was stopped: they carry the size they were listed with, and nothing read.
+	Unmeasured int
 }
 
-// Skipped counts what the walk passed over by its own rules rather than by a budget.
-// git lists neither a link's target nor anything but files, so a scan through git
-// counts the symbolic links it lists and nothing else.
+// Skipped counts what the listing passed over by its own rules rather than by a
+// budget. Through git, a directory is counted once for the files of it git listed,
+// and special files and unreadable directories are not listed at all.
 //
 // Implements: REQ-LANG-034
 type Skipped struct {
@@ -123,10 +128,10 @@ var homeIgnore = []string{
 	".pyenv", ".nvm", ".rbenv", ".sdkman", ".conda", "miniconda3", "anaconda3", ".virtualenvs",
 	".local", ".config", ".mozilla", ".thunderbird", ".vscode-server", ".vscode-oss", ".cursor",
 	".docker", ".kube", ".minikube", ".vagrant.d", ".android", ".AndroidStudio", ".java",
-	".Trash", "Library", "snap", ".var", "go/pkg",
+	".Trash", "Library", "snap", ".var", "go/pkg", "AppData", "scoop", ".gradle",
 }
 
-// entry is a file a lister found, with the size it measured when it had to.
+// entry is a file a lister found, with its size.
 type entry struct {
 	path string
 	size int64
@@ -142,42 +147,53 @@ func Scan(ctx context.Context, root string, options Options) ([]*File, error) {
 // the budgets of options, and measures every file it keeps.
 //
 // When ctx is canceled Run stops and returns ctx's error with a Result that is still
-// whole: every file in it was measured, and what was not reached by then is counted
-// as omitted. The caller tells a budget's cancellation from the user's.
+// whole: every file listed by then is in it, the ones not measured yet with the size
+// they were listed with and nothing read (Result.Unmeasured counts them). The caller
+// tells a budget's cancellation from the user's.
 //
-// Implements: REQ-LANG-035, REQ-LANG-036
+// Implements: REQ-LANG-034, REQ-LANG-035, REQ-LANG-036
 func Run(ctx context.Context, root string, options Options) (*Result, error) {
 	r := &Result{Omitted: map[string]int{}, OmittedDirectories: map[string]int{}}
 	b := &budget{options: options, result: r}
-	entries, err := gitFiles(ctx, root, options.Exclude, &r.Skipped)
+	rules, err := newRules(root, options)
+	if err != nil {
+		return r, err
+	}
+	entries, err := gitFiles(ctx, root, rules, b)
 	switch {
-	case err == nil:
+	case err == nil, ctx.Err() != nil && len(entries) > 0:
 		entries = b.choose(entries)
 	case ctx.Err() != nil:
 		return r, ctx.Err()
 	default:
-		r.Skipped = Skipped{}
-		if entries, err = walkFiles(ctx, root, options, b); err != nil && ctx.Err() == nil {
+		*r = Result{Omitted: map[string]int{}, OmittedDirectories: map[string]int{}}
+		if entries, err = walkFiles(ctx, root, rules, b); err != nil && ctx.Err() == nil {
 			return r, err
 		}
 	}
 
 	files := make([]*File, 0, len(entries))
 	for _, e := range entries {
-		files = append(files, &File{Path: e.path, AbsolutePath: filepath.Join(root, filepath.FromSlash(e.path)), Language: Language(e.path)})
+		files = append(files, &File{
+			Path: e.path, AbsolutePath: filepath.Join(root, filepath.FromSlash(e.path)),
+			Language: Language(e.path), Size: e.size,
+		})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 
-	r.Files = measureAll(ctx, files, options.MaxFileSize, b)
+	r.Files = files
+	r.Unmeasured = measureAll(ctx, files, options.MaxFileSize)
 	return r, ctx.Err()
 }
 
-// measureAll measures files, in parallel, and returns them. Stopped part way, it
-// returns the ones it measured and counts the rest as omitted: a file nobody measured
-// has no size, lines or language worth showing.
+// measureAll measures files in parallel, and returns how many it did not get to
+// before ctx was canceled. Those keep the size they were listed with and nothing
+// else: no lines, and nothing read to tell their language or that they are binary.
+// That is what a file over --max-file-size is drawn from too, and a map of the files
+// that were listed is worth more than an empty one.
 //
 // Implements: REQ-DIST-016, REQ-LANG-036
-func measureAll(ctx context.Context, files []*File, maxFileSize int64, b *budget) []*File {
+func measureAll(ctx context.Context, files []*File, maxFileSize int64) int {
 	var g errgroup.Group
 	g.SetLimit(runtime.NumCPU())
 	for _, f := range files {
@@ -187,18 +203,13 @@ func measureAll(ctx context.Context, files []*File, maxFileSize int64, b *budget
 		g.Go(func() error { measure(f, maxFileSize); f.measured = true; return nil })
 	}
 	g.Wait()
-	if ctx.Err() == nil {
-		return files
-	}
-	kept := files[:0]
+	unmeasured := 0
 	for _, f := range files {
-		if f.measured {
-			kept = append(kept, f)
-		} else {
-			b.result.Omitted[b.onMap(path.Dir(f.Path))]++
+		if !f.measured {
+			unmeasured++
 		}
 	}
-	return kept
+	return unmeasured
 }
 
 // budget is what a scan has taken so far against its Options' budgets.
@@ -208,7 +219,9 @@ type budget struct {
 	files       int
 	directories int
 	bytes       int64
-	// full is set once any budget is reached: nothing more is taken.
+	// full is set once the file or byte budget is reached: no more files are taken,
+	// and the walk reads no more directories. The directory budget only stops new
+	// directories from being entered; the ones already counted are still read.
 	full bool
 	// listed is every directory holding a file taken, with its ancestors.
 	listed map[string]bool
@@ -216,21 +229,22 @@ type budget struct {
 
 // reach records that the budget named was reached.
 func (b *budget) reach(name string) {
-	b.full = true
 	if !slices.Contains(b.result.Limits, name) {
 		b.result.Limits = append(b.result.Limits, name)
 	}
 }
 
-// file takes a file of size bytes in directory, or counts it as omitted once a budget
-// is reached; size only matters with MaxBytes.
+// file takes a file of size bytes in directory, or counts it as omitted once the
+// file or byte budget is reached.
 func (b *budget) file(directory string, size int64) bool {
 	o := b.options
 	switch {
 	case b.full:
 	case o.MaxFiles > 0 && b.files >= o.MaxFiles:
+		b.full = true
 		b.reach("files")
 	case o.MaxBytes > 0 && (o.MaxFileSize <= 0 || size <= o.MaxFileSize) && b.bytes+size > o.MaxBytes:
+		b.full = true
 		b.reach("bytes")
 	default:
 		b.files++
@@ -269,7 +283,8 @@ func (b *budget) onMap(directory string) string {
 }
 
 // enter decides whether the walk enters a subdirectory of directory; one it does not
-// enter is counted as omitted.
+// enter is counted as omitted. Reaching the directory budget stops only this: the
+// directories already entered are read, and their files taken, all the same.
 func (b *budget) enter(directory string) bool {
 	o := b.options
 	switch {
@@ -286,7 +301,9 @@ func (b *budget) enter(directory string) bool {
 
 // choose takes git's listing within the budgets, shallowest files first, so that a
 // budget reached keeps the top of the tree whole - what a walk breadth first takes.
-// MaxDirectories counts the directories the files taken are in.
+// MaxDirectories counts the directories the files taken are in: a file that would
+// bring in one too many is left out, and the files of directories already in are
+// still taken.
 func (b *budget) choose(entries []entry) []entry {
 	o := b.options
 	if o.MaxFiles <= 0 && o.MaxDirectories <= 0 && o.MaxBytes <= 0 {
@@ -300,6 +317,8 @@ func (b *budget) choose(entries []entry) []entry {
 		directory := path.Dir(e.path)
 		if !b.full && o.MaxDirectories > 0 && b.directories+b.unlisted(directory) > o.MaxDirectories {
 			b.reach("directories")
+			b.result.Omitted[b.onMap(directory)]++
+			continue
 		}
 		if b.file(directory, e.size) {
 			b.directories = len(b.listed) - 1 // the root is not counted
@@ -318,45 +337,181 @@ func (b *budget) unlisted(directory string) int {
 	return n
 }
 
+// rules are what both listers skip besides the budgets: the exclude globs, what a
+// home directory keeps, and other file systems.
+type rules struct {
+	exclude []string
+	// home are homeIgnore's directories relative to the root, when the home
+	// directory is the root or inside it.
+	home map[string]bool
+	// device is the root's file system; known is false where it cannot be told.
+	device uint64
+	known  bool
+}
+
+func newRules(root string, options Options) (rules, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return rules{}, err
+	}
+	device, known := deviceOf(info)
+	return rules{exclude: options.Exclude, home: homeDirectories(root, options.Home), device: device, known: known}, nil
+}
+
+// otherDevice reports whether info is of another file system than the root's.
+func (r rules) otherDevice(info fs.FileInfo) bool {
+	if !r.known {
+		return false
+	}
+	id, ok := deviceOf(info)
+	return ok && id != r.device
+}
+
+// skippedBy is the outermost directory above the file relative that the home
+// directory's list skips - or, with builtIn, the built-in ignore list - and "" when
+// none is.
+func (r rules) skippedBy(relative string, builtIn bool) string {
+	var found string
+	for d := path.Dir(relative); d != "."; d = path.Dir(d) {
+		if r.home[d] || builtIn && defaultIgnore[path.Base(d)] {
+			found = d // the outermost one, so that one directory is counted once
+		}
+	}
+	return found
+}
+
+// gitListingFactor is how many times MaxFiles git may list before the listing is cut:
+// enough that the budgets still choose the shallowest files of an ordinary
+// repository, and few enough that a home directory under git (dotfiles), with
+// millions of files nothing ignores, is not held whole.
+const gitListingFactor = 4
+
 // gitFiles lists tracked and untracked-but-not-ignored files, which honors every
-// .gitignore, .git/info/exclude and the global excludes file for free; files the
-// exclude globs match are left out here, before any budget counts them.
+// .gitignore, .git/info/exclude and the global excludes file for free.
+//
+// The walk's rules hold here too: files the exclude globs match, what a home
+// directory keeps, other file systems and symbolic links are left out; and so is
+// what the built-in ignore list names, among the files git does not track - a
+// repository that commits vendor/ means it, an untracked node_modules is only
+// there. The listing is read as git writes it and cut at gitListingFactor times
+// MaxFiles, rather than held whole.
 //
 // Duplicates - a file with merge conflicts is listed once per stage - are dropped
 // here rather than with --deduplicate, which needs git 2.31; an older git refuses
 // the option, and the walk it would fall back to knows none of the ignore files.
 //
-// Implements: REQ-LANG-017, REQ-LANG-031, REQ-LANG-034
-func gitFiles(ctx context.Context, root string, exclude []string, skipped *Skipped) ([]entry, error) {
-	command := gitlocal.Command(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	out, err := command.Output()
-	if err != nil {
-		return nil, err
+// Implements: REQ-LANG-017, REQ-LANG-031, REQ-LANG-034, REQ-LANG-035
+func gitFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, error) {
+	limit := 0
+	if b.options.MaxFiles > 0 {
+		limit = gitListingFactor * b.options.MaxFiles
 	}
-	var entries []entry
+	skipped := &b.result.Skipped
+	ignored, mounts := map[string]bool{}, map[string]bool{}
 	seen := map[string]bool{}
-	for _, p := range bytes.Split(out, []byte{0}) {
-		if len(p) == 0 || seen[string(p)] {
-			continue
+	var entries []entry
+	for _, untracked := range []bool{false, true} {
+		arguments := []string{"ls-files", "-z", "--cached"}
+		if untracked {
+			arguments = []string{"ls-files", "-z", "--others", "--exclude-standard"}
 		}
-		seen[string(p)] = true
-		if excluded(string(p), exclude) {
-			continue
+		cut := false
+		err := gitList(ctx, root, arguments, func(p string) bool {
+			if seen[p] {
+				return true
+			}
+			seen[p] = true
+			if excluded(p, r.exclude) {
+				return true
+			}
+			if d := r.skippedBy(p, untracked); d != "" {
+				if !ignored[d] {
+					ignored[d] = true
+					skipped.Ignored++
+				}
+				return true
+			}
+			// Deleted-but-tracked files and submodule entries are listed but are not
+			// regular files. Nor is a symbolic link, deliberately (Lstat): a committed
+			// link may point anywhere on this machine, and a file node's content is
+			// served by /api/file and written into the HTML export.
+			fileInfo, err := os.Lstat(filepath.Join(root, p))
+			switch {
+			case err != nil:
+			case fileInfo.Mode()&fs.ModeSymlink != 0:
+				skipped.Links++
+			case !fileInfo.Mode().IsRegular():
+			case r.otherDevice(fileInfo):
+				if d := path.Dir(p); !mounts[d] {
+					mounts[d] = true
+					skipped.Mounts++
+				}
+			default:
+				entries = append(entries, entry{path: p, size: fileInfo.Size()})
+				if limit > 0 && len(entries) >= limit {
+					cut = true
+					return false
+				}
+			}
+			return true
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return entries, ctx.Err() // stopped: what was listed is kept
+			}
+			return nil, err
 		}
-		// Deleted-but-tracked files and submodule entries are listed but are not regular
-		// files. Nor is a symbolic link, deliberately (Lstat): a committed link may point
-		// anywhere on this machine, and a file node's content is served by /api/file and
-		// written into the HTML export. walkFiles skips links too.
-		fileInfo, err := os.Lstat(filepath.Join(root, string(p)))
-		switch {
-		case err != nil:
-		case fileInfo.Mode().IsRegular():
-			entries = append(entries, entry{path: string(p), size: fileInfo.Size()})
-		case fileInfo.Mode()&fs.ModeSymlink != 0:
-			skipped.Links++
+		if cut {
+			b.reach("listing")
+			b.result.Listed = limit
+			break
 		}
 	}
 	return entries, nil
+}
+
+// gitList runs git with arguments and hands each NUL-terminated path it writes to
+// each, as it writes it, until each returns false; git is then stopped.
+func gitList(ctx context.Context, root string, arguments []string, each func(string) bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	command := gitlocal.Command(ctx, root, arguments...)
+	out, err := command.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := command.Start(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(out)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, 0); i >= 0 {
+			return i + 1, data[:i], nil
+		}
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	})
+	stopped := false
+	for scanner.Scan() {
+		if p := scanner.Text(); p != "" && !each(p) {
+			stopped = true
+			break
+		}
+	}
+	if stopped {
+		cancel()
+		command.Wait()
+		return nil
+	}
+	if err := scanner.Err(); err != nil {
+		cancel()
+		command.Wait()
+		return err
+	}
+	return command.Wait()
 }
 
 // walkBatch is how many entries of one directory are read at a time, so that a
@@ -372,15 +527,8 @@ const walkBatch = 4096
 // It stops when ctx is canceled, with what it listed so far and ctx's error.
 //
 // Implements: REQ-LANG-018, REQ-LANG-031, REQ-LANG-034, REQ-LANG-035
-func walkFiles(ctx context.Context, root string, options Options, b *budget) ([]entry, error) {
-	rootInfo, err := os.Stat(root)
-	if err != nil {
-		return nil, err
-	}
-	exclude, home := options.Exclude, homeDirectories(root, options.Home)
-	rootDevice, deviceKnown := device(rootInfo)
+func walkFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, error) {
 	skipped := &b.result.Skipped
-	sizes := b.options.MaxBytes > 0
 	var entries []entry
 	queue := []string{"."}
 	for i := 0; i < len(queue); i++ {
@@ -414,23 +562,21 @@ func walkFiles(ctx context.Context, root string, options Options, b *budget) ([]
 					skipped.Links++
 				case t.IsDir():
 					switch {
-					case defaultIgnore[name] || home[relative] || besideManifest(name, absolute):
+					case defaultIgnore[name] || r.home[relative] || besideManifest(name, absolute):
 						skipped.Ignored++
-					case excludedName(name, exclude):
-					case deviceKnown && otherDevice(d, rootDevice):
+					case excludedName(name, r.exclude):
+					case r.otherDirectory(d):
 						skipped.Mounts++
 					case b.enter(directory):
 						queue = append(queue, relative)
 					}
 				case t.IsRegular():
-					if excluded(relative, exclude) {
+					if excluded(relative, r.exclude) {
 						continue
 					}
 					var size int64
-					if sizes {
-						if info, err := d.Info(); err == nil {
-							size = info.Size()
-						}
+					if info, err := d.Info(); err == nil {
+						size = info.Size()
 					}
 					if b.file(directory, size) {
 						entries = append(entries, entry{path: relative, size: size})
@@ -468,15 +614,19 @@ func homeDirectories(root, home string) map[string]bool {
 	return directories
 }
 
-// otherDevice reports whether the directory d is on another device than root's.
-func otherDevice(d fs.DirEntry, root uint64) bool {
-	info, err := d.Info()
-	if err != nil {
+// otherDirectory reports whether the directory d is on another file system than the
+// root's.
+func (r rules) otherDirectory(d fs.DirEntry) bool {
+	if !r.known {
 		return false
 	}
-	id, ok := device(info)
-	return ok && id != root
+	info, err := d.Info()
+	return err == nil && r.otherDevice(info)
 }
+
+// deviceOf is device, which tests replace to stand a directory on a file system of
+// its own.
+var deviceOf = device
 
 // hardhatConfigs are the names a Hardhat project's config goes by.
 var hardhatConfigs = []string{"hardhat.config.js", "hardhat.config.ts", "hardhat.config.cjs", "hardhat.config.mjs", "hardhat.config.cts", "hardhat.config.mts"}

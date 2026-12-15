@@ -14,7 +14,8 @@ verification:
 ## Statement
 
 When the analyzed directory is the user's home directory (also when reached
-through a symbolic link) or the root of a file system, the system **should**
+through a symbolic link), a directory holding it (`/home`, `/Users`) or the
+root of a file system, the system **should**
 log a `warning:` line saying so, and **shall** go on with the analysis held to
 its budgets (REQ-LANG-035).
 
@@ -28,4 +29,5 @@ warning says why the map will be partial.
 
 1. A home directory, the same with a trailing separator, and a home directory
    behind a link are recognized; a project inside it is not.
-2. A file system root is recognized.
+2. A file system root, and the directory holding the home directory, are
+   recognized.

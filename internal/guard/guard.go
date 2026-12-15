@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 )
 
 // The causes an analysis is stopped early with. A run stopped by either returns what
@@ -21,20 +22,45 @@ var (
 	ErrMemory = errors.New("memory limit reached")
 )
 
-// Broad says why root is too broad to be one project - it is a home directory or the
-// root of a file system - or "" when it is neither. home is the user's home
+// Broad says why root is too broad to be one project - it is a home directory, holds
+// one (/home, /Users), or is the root of a file system - or "" when none of these. home is the user's home
 // directory, "" when unknown.
 //
 // Implements: REQ-CLI-012
 func Broad(root, home string) string {
 	root = filepath.Clean(root)
-	if home != "" && sameDirectory(root, filepath.Clean(home)) {
-		return "your home directory"
-	}
 	if filepath.Dir(root) == root {
 		return "the root of a file system"
 	}
+	if home == "" {
+		return ""
+	}
+	home = filepath.Clean(home)
+	if sameDirectory(root, home) {
+		return "your home directory"
+	}
+	if within(root, home) {
+		return "a directory holding your home directory"
+	}
 	return ""
+}
+
+// within reports whether home is inside root, its links resolved or not.
+func within(root, home string) bool {
+	for _, h := range []string{home, resolved(home)} {
+		if relative, err := filepath.Rel(root, h); err == nil && relative != "." &&
+			relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolved(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return p
 }
 
 // sameDirectory compares two cleaned paths, the home directory's symbolic links

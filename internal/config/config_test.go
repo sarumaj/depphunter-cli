@@ -817,7 +817,7 @@ func TestBudgetSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if config.MaxFiles != 100_000 || config.MaxDirectories != 50_000 || config.MaxBytes != 1<<30 ||
-		config.MaxSymbols != 200_000 || config.MaxTime != 5*time.Minute || config.MaxMemory != 0 {
+		config.MaxSymbols != 1_000_000 || config.MaxTime != 5*time.Minute || config.MaxMemory != 0 {
 		t.Errorf("defaults: %+v", config)
 	}
 
@@ -829,7 +829,7 @@ func TestBudgetSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if config.MaxFiles != 500_000 || config.MaxTime != 20*time.Minute || config.MaxDirectories != 7 ||
-		config.MaxBytes != 1024 || config.MaxSymbols != 200_000 || config.MaxMemory != 2<<30 {
+		config.MaxBytes != 1024 || config.MaxSymbols != 1_000_000 || config.MaxMemory != 2<<30 {
 		t.Errorf("layered: %+v", config)
 	}
 

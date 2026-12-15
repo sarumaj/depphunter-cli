@@ -3,8 +3,10 @@ package analyze
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/sarumaj/depphunter-cli/internal/guard"
 	"github.com/sarumaj/depphunter-cli/internal/lang"
 	"github.com/sarumaj/depphunter-cli/internal/lang/golang"
+	"github.com/sarumaj/depphunter-cli/internal/lang/python"
 	"github.com/sarumaj/depphunter-cli/internal/scan"
 )
 
@@ -53,22 +56,39 @@ func warned(g *graph.Graph, text string) bool {
 	return false
 }
 
+// symbolsOf counts the symbols on g by the file they are in.
+func symbolsOf(g *graph.Graph) map[string]int {
+	out := map[string]int{}
+	for n := range g.Of(graph.KindSymbol) {
+		out[graph.FileOf(n.Parent)]++
+	}
+	return out
+}
+
+// The symbol budget is shared over the files, whichever plugin claims them: the
+// last plugin's files get as much as the first's.
+//
 // Verifies: REQ-LANG-035, REQ-LANG-036
 func TestSymbolBudget(t *testing.T) {
 	root := t.TempDir()
-	writeProject(t, root, manyGoFiles(3, 2))
-	g, _, err := Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MaxSymbols: 4})
+	files := manyGoFiles(2, 4)
+	files["py/a.py"] = "def a1(): pass\ndef a2(): pass\ndef a3(): pass\ndef a4(): pass\n"
+	files["py/b.py"] = "def b1(): pass\ndef b2(): pass\ndef b3(): pass\ndef b4(): pass\n"
+	writeProject(t, root, files)
+	plugins := []lang.Plugin{golang.Plugin{}, python.Plugin{}}
+	g, _, err := Run(context.Background(), root, Options{Plugins: plugins, MaxSymbols: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := count(g, graph.KindSymbol); n != 4 {
-		t.Errorf("%d symbols on the graph, want 4", n)
+	want := map[string]int{"p0/f0.go": 2, "p0/f1.go": 2, "py/a.py": 2, "py/b.py": 2}
+	if got := symbolsOf(g); !reflect.DeepEqual(got, want) {
+		t.Errorf("symbols by file %v, want %v", got, want)
 	}
-	if g.Partial == nil || g.Partial.Symbols != 2 || !warned(g, "--max-symbols") {
-		t.Errorf("partial %+v, want 2 symbols left out and a warning", g.Partial)
+	if g.Partial == nil || g.Partial.Symbols != 8 || !warned(g, "--max-symbols") {
+		t.Errorf("partial %+v, want 8 symbols left out and a warning", g.Partial)
 	}
 
-	g, _, err = Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MaxSymbols: 6})
+	g, _, err = Run(context.Background(), root, Options{Plugins: plugins, MaxSymbols: 16})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,16 +138,27 @@ func TestFileBudgetLeavesAPartialGraph(t *testing.T) {
 	}
 }
 
-// The memory guard stops an analysis whose heap reaches its share of the limit; what
-// was scanned is on the graph, nothing was parsed, and the run is not an error.
+// The memory guard stops an analysis whose heap grows past its share of what was
+// left under the limit when it started; what was scanned is on the graph, nothing
+// was parsed, and the run is not an error. The guard is read only between stages
+// here - the watch while a stage runs is set to an hour - so that a slow scan on a
+// loaded machine cannot be stopped part way and change what is on the graph.
 //
 // Verifies: REQ-LANG-036, REQ-LANG-037
 func TestMemoryGuardStopsTheAnalysis(t *testing.T) {
 	root := t.TempDir()
 	writeProject(t, root, manyGoFiles(20, 1))
-	live := heapLive
-	t.Cleanup(func() { heapLive = live })
-	heapLive = func() uint64 { return 600 } // over half of a 1000-byte limit
+	live, every := heapLive, watchEvery
+	t.Cleanup(func() { heapLive, watchEvery = live, every })
+	watchEvery = time.Hour
+	// 100 live when the run starts, then 600: over 100 + half of the 900 left.
+	var reads atomic.Int64
+	heapLive = func() uint64 {
+		if reads.Add(1) == 1 {
+			return 100
+		}
+		return 600
+	}
 
 	g, stats, err := Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MemoryLimit: 1000})
 	if err != nil {
@@ -139,10 +170,15 @@ func TestMemoryGuardStopsTheAnalysis(t *testing.T) {
 	if stats.Parsed != 0 || count(g, graph.KindFile) != 21 {
 		t.Errorf("parsed %d, %d files on the graph; want 0 and 21", stats.Parsed, count(g, graph.KindFile))
 	}
+	if g.Partial.Unread != 20 || !warned(g, "20 files were not parsed") {
+		t.Errorf("partial %+v, want the 20 Go files counted as not parsed", g.Partial)
+	}
 
-	heapLive = func() uint64 { return 400 } // under half: nothing to stop
+	// What was live before the run - the map a --watch re-analysis replaces - is not
+	// the run's: 600 live from the start, and the run adds nothing to it.
+	heapLive = func() uint64 { return 600 }
 	if g, _, _ = Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MemoryLimit: 1000}); g.Partial != nil {
-		t.Errorf("stopped under the threshold: %+v", g.Partial)
+		t.Errorf("stopped for what was live before the run: %+v", g.Partial)
 	}
 }
 
@@ -186,9 +222,19 @@ func TestPartialRunKeepsTheCache(t *testing.T) {
 		return stats
 	}
 	run(Options{})
+	// A change the partial run parses, so that it has something to save: what it
+	// saves must still hold the files it did not reach.
+	writeProject(t, root, map[string]string{"p0/f0.go": "package p0\n\nfunc Changed() {}\n"})
 	run(Options{Scan: scan.Options{MaxFiles: 5}})
 	if stats := run(Options{}); stats.Parsed != 0 || stats.Cached != 20 {
 		t.Errorf("after a partial run: parsed %d, cached %d; want 0 and 20", stats.Parsed, stats.Cached)
+	}
+	// A run short of symbols only parsed everything, and prunes what it did not use.
+	writeProject(t, root, map[string]string{"p0/f0.go": "package p0\n\nfunc ChangedAgain() {}\n"})
+	run(Options{MaxSymbols: 1})
+	writeProject(t, root, map[string]string{"p0/f0.go": "package p0\n\nfunc Changed() {}\n"})
+	if stats := run(Options{}); stats.Parsed != 1 {
+		t.Errorf("parsed %d after a symbol-short run, want 1: its unused entries were kept", stats.Parsed)
 	}
 }
 

@@ -73,9 +73,12 @@ func MemoryLimit(flag int64, m Machine) Memory {
 // already, and no limit leaves the runtime as it is.
 func (m Memory) Apply() {
 	if m.Limit > 0 && m.Source != "GOMEMLIMIT" {
-		debug.SetMemoryLimit(m.Limit)
+		setMemoryLimit(m.Limit)
 	}
 }
+
+// setMemoryLimit is the runtime's, which tests replace.
+var setMemoryLimit = debug.SetMemoryLimit
 
 // cgroupLimit is the tightest memory limit of this process's cgroup and the groups
 // above it (cgroup v2's memory.max, or v1's memory.limit_in_bytes); 0 for none. A

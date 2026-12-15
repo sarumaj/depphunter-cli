@@ -336,6 +336,13 @@ func (c *Config) project(files []*scan.File) {
 			c.projectYarnrc(yarn.chain(path.Dir(f.Path)), add)
 			continue
 		}
+		// A configuration file is small and text. What the scan found binary or too
+		// large to read is not read here either: on a large tree that is most of
+		// the bytes there are.
+		// Implements: REQ-LANG-035
+		if f.Binary || f.TooLarge || f.Size > lang.MaxParseSize {
+			continue
+		}
 		data, err := os.ReadFile(f.AbsolutePath)
 		if err != nil {
 			continue

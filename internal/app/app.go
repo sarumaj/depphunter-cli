@@ -60,6 +60,8 @@ type app struct {
 	private        *scope.Private
 	// memory is the soft memory limit the run keeps to, and where it came from.
 	memory guard.Memory
+	// shown is the graph the served map shows, which --watch replaces.
+	shown *graph.Graph
 }
 
 // Run analyzes settings.Root once, and then writes the export --export asked for, or
@@ -177,7 +179,7 @@ func (a *app) analyze(ctx context.Context) (*graph.Graph, error) {
 	}
 	log.Printf("analyzed %s: %d files (%d parsed, %d cached), %d nodes, %d edges in %s",
 		a.settings.Root, stats.Files, stats.Parsed, stats.Cached, len(g.Nodes), len(g.Edges), time.Since(start).Round(time.Millisecond))
-	a.warnPartial(g, stats)
+	a.warnPartial(g, stats, true)
 	explain(a.settings, stats.Resolution)
 	if err := a.cache.Save(); err != nil {
 		log.Printf("cache not saved: %v", err)
@@ -198,13 +200,14 @@ func warnBroad(root string) {
 	}
 }
 
-// warnPartial logs what the walk passed over by its own rules, and a warning for
-// every budget the analysis reached. "warning: " starts each such line, which is what
+// warnPartial logs a warning for every budget the analysis reached and, with
+// skipped (the first analysis; a --watch re-analysis would only repeat it), what the
+// listing passed over by its own rules. "warning: " starts each such line, which is what
 // the VS Code extension shows the user.
 //
 // Implements: REQ-LANG-034, REQ-LANG-036
-func (a *app) warnPartial(g *graph.Graph, stats analyze.Stats) {
-	if s := stats.Skipped; s.Links+s.Special+s.Mounts+s.Unreadable > 0 {
+func (a *app) warnPartial(g *graph.Graph, stats analyze.Stats, skipped bool) {
+	if s := stats.Skipped; skipped && s.Total() > 0 {
 		log.Printf("skipped: %d ignored directories, %d symbolic links, %d special files, %d other file systems, %d unreadable directories",
 			s.Ignored, s.Links, s.Special, s.Mounts, s.Unreadable)
 	}
