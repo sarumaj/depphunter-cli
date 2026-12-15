@@ -54,12 +54,11 @@ func TestMemoryLimit(t *testing.T) {
 			"/sys/fs/cgroup/memory/docker/memory.limit_in_bytes":     "9223372036854771712\n",
 		}), Memory{3 << 28, "the cgroup's memory.max"}},
 		// v1 writes "none" as a number near the largest there is; on the process's own
-		// group it must not pass for a limit.
+		// group it must not pass for a limit - with no other to compare it with.
 		{"cgroup v1 none on the leaf", 0, machine(nil, 0, map[string]string{
-			"/proc/meminfo":     meminfo,
 			"/proc/self/cgroup": "4:memory:/user\n",
 			"/sys/fs/cgroup/memory/user/memory.limit_in_bytes": "9223372036854771712\n",
-		}), Memory{6 << 30, "the system's memory"}},
+		}), Memory{DefaultMemory, "the default"}},
 		{"a cgroup larger than the machine", 0, machine(nil, 0, map[string]string{
 			"/proc/meminfo":                 meminfo,
 			"/proc/self/cgroup":             "0::/big\n",
