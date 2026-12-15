@@ -177,8 +177,10 @@ flowchart TB
 ```
 
 1. **Scan** (`internal/scan`) lists the project's files through `git ls-files`
-   (so `.gitignore` applies) or a built-in ignore list, applies `exclude`
-   globs, and measures language (by extension) and lines of code.
+   (so `.gitignore` applies) or a breadth-first walk with a built-in ignore list,
+   applies `exclude` globs and the budgets on files, directories and bytes, and
+   measures language (by extension) and lines of code. See
+   [Budgets and memory](#budgets-and-memory).
 2. **Extract** (`internal/lang/*`): every language plugin claims files and
    extracts imports and top-level symbols from the content alone. Files are
    parsed in parallel; results are cached by the SHA-256 of the content, the
@@ -318,12 +320,12 @@ left out, and the 52 plugins and the readers they share are one box.
 ```mermaid
 flowchart TB
     main["cmd/depphunter"] --> app & config & latest & findings
-    app["internal/app"] --> analyze & all & index & auth & scope & userconf
+    app["internal/app"] --> analyze & all & index & auth & scope & userconf & guard
     app --> cache & findings & history & lsp & watch & latest
     app --> server & web & export & editor & config
     all["lang/all"] --> plugins & lang
     plugins["lang/&lt;language&gt;, treesitter, oci, nuget, edn, …"] --> lang
-    analyze --> cache & lang
+    analyze --> cache & lang & guard
     cache --> lang & store
     config --> lang
     index --> auth & plugins & lang & npmconf & pyconf & userconf & store
@@ -351,7 +353,8 @@ directions when the walk has a new question to ask.
 | `app`                               | One run: the cache, plugins, credentials, private scope and index client wired into one analysis (`app.go`), then the export (`export.go`) or the served map (`serve.go`) with its background loaders (`loaders.go`) and `--watch`.                                          | `Run`                                                                  |
 | `latest`                            | Runs a function on the newest value handed to it, one call at a time; a burst of re-analyses becomes one follow-up run of each loader.                                                                                                                                       | `Runner[T]`, `New`                                                     |
 | `config`                            | Settings from defaults, user and project files, `DEPPHUNTER_*` and flags (viper); saving the view settings; what a project file may set.                                                                                                                                     | `Config`, `UI`, `RegisterFlags`, `Load`, `SaveUI`                      |
-| `scan`                              | Lists files (`git ls-files`, or a walk with built-in ignores), maps names to languages (`lang.go`), reads `#!` lines, counts lines, flags binary and oversized files.                                                                                                        | `File`, `Options`, `Scan`, `Language`                                  |
+| `scan`                              | Lists files (`git ls-files`, or a breadth-first walk with built-in ignores) within the budgets, maps names to languages (`lang.go`), reads `#!` lines, counts lines, flags binary and oversized files.                                                                       | `File`, `Options`, `Result`, `Run`, `Scan`, `Language`                 |
+| `guard`                             | What keeps a run within the machine: the soft memory limit (flag, `GOMEMLIMIT`, cgroup, system memory), the live-heap guard that stops an analysis at half of it, and the warning for a home directory or `/`.                                                               | `MemoryLimit`, `Heap`, `Broad`, `ErrTime`, `ErrMemory`                 |
 | `lang`                              | The plugin contract (`lang.go`) and the helpers every plugin shares; see below.                                                                                                                                                                                              | `Plugin`, `Resolver`, `Target`, `Extraction`, `Analyze`                |
 | `lang/all`                          | The one list of plugins, in the order they run; the command and the benchmark both take it.                                                                                                                                                                                  | `Plugins`, `Options`                                                   |
 | `lang/<language>`                   | One plugin per ecosystem family (`golang`, `javascript`, `python`, …); shared readers beside them (`treesitter`, `oci`, `nuget`, `edn`, `starlark`, `cocoapods`, `juliapkg`, `luarocks`, `opam`, `yamlnode`), the lexers' byte tests in `chars`, test helpers in `langtest`. | `Plugin{}`                                                             |
@@ -370,6 +373,38 @@ directions when the walk has a new question to ask.
 | `watch`                             | fsnotify on analyzed directories, debounced.                                                                                                                                                                                                                                 | `Watcher`                                                              |
 | `server`                            | Loopback HTTP API, token and cookie, SSE, the session shared with the editor panel; `response.go` keeps each body encoded once, with its ETag and gzip, and answers 304.                                                                                                     | `Server`, `New`, `Handler`                                             |
 | `export`, `web`, `minify`, `editor` | JSON, GraphML and DOT; the embedded UI and the self-contained HTML export; stripping comments from UI assets; editor command templates.                                                                                                                                      | `export.Write`, `web.WriteStatic`, `editor.Command`                    |
+
+### Budgets and memory
+
+An analysis holds everything it finds until the graph is built: a `scan.File`
+per file, each plugin's extractions, a node per directory, file and symbol, and
+then the JSON document and its gzip in the server. On synthetic home-directory
+trees, 50 000 files came to 730 000 nodes (nearly all symbols), 1.1 GB of
+memory and a 120 MB document, and 100 000 files were killed at a 1.5 GB cap.
+Nothing in that chain is per-file streaming, so the guard
+([README](README.md#large-trees)) bounds what goes in rather than how it is
+held:
+
+- `scan.Run` applies the budgets on files, directories and bytes while it lists,
+  breadth first (git's listing is sorted by depth first), so a budget reached
+  keeps the top of the tree. It counts what it left out on the nearest
+  directory that holds a file it kept (`Result.Omitted`,
+  `Result.OmittedDirectories`); the builder copies the counts onto those
+  directory nodes, so they are bounded by the directories on the map.
+- `analyze.Run` derives a context, `work`, that the time limit and the heap
+  guard cancel with `guard.ErrTime` or `guard.ErrMemory`. Every stage takes
+  `work`; after each, a cancellation of `work` but not of the run's own context
+  is a budget, and the run carries on to build what it has, with
+  `graph.Partial` saying what is missing. Add a stage the same way: pass it
+  `work`, and on its return check the run's context for an error first.
+- The symbol budget is applied where symbols become nodes
+  (`builder.fileResult`): every file is still parsed and resolved, since that
+  is what the edges need.
+- `guard.NewHeap` reads the live heap (`/gc/heap/live:bytes`) every 50 ms and
+  between plugins. Tests swap `heapLive` in `internal/analyze` for a function
+  of their own rather than allocate their way to a limit.
+- A partial run calls `cache.KeepAll`, so the entries of files it did not reach
+  survive to the next run.
 
 ### The language plugin contract
 

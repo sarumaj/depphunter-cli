@@ -196,7 +196,8 @@ code. The page served is identical in both cases.
 
 - [Command-line tool](#command-line-tool): [Install](#install) ·
   [Usage](#usage) · [Configuration](#configuration) ·
-  [Watch mode and cache](#watch-mode-and-cache) · [Exports](#exports) ·
+  [Watch mode and cache](#watch-mode-and-cache) · [Large trees](#large-trees) ·
+  [Exports](#exports) ·
   [HTTP API](#http-api) ·
   [Opening files in an editor](#opening-files-in-an-editor)
 - [VS Code extension](#vs-code-extension):
@@ -269,6 +270,12 @@ depphunter --export html -o map.html  # write a self-contained map
 | `--no-open`         |                           | print the URL rather than opening a browser                                                   |
 | `--exclude`         |                           | glob of paths to omit; repeatable                                                             |
 | `--max-file-size`   | `2097152`                 | files above this size are listed but not read                                                 |
+| `--max-files`       | `100000`                  | analyze at most this many files; see [Large trees](#large-trees)                              |
+| `--max-dirs`        | `50000`                   | enter at most this many directories                                                           |
+| `--max-bytes`       | `1073741824`              | read at most this many bytes of files in all                                                  |
+| `--max-symbols`     | `200000`                  | put at most this many symbols on the map                                                      |
+| `--max-time`        | `5m`                      | stop the analysis after this long and show what it has                                        |
+| `--max-memory`      | *(derived)*               | soft memory limit in bytes; `-1` for none                                                     |
 | `--config`          | `<path>/.depphunter.yaml` | configuration file to read                                                                    |
 | `--theme`           | `auto`                    | `auto`, `light` or `dark`                                                                     |
 | `--color-by`        | `language`                | `language`, `size`, `commits`, `churn`, `age` or `authors`                                    |
@@ -316,7 +323,9 @@ Settings are resolved in the following order of increasing precedence: built-in
 defaults; the user configuration
 (`$XDG_CONFIG_HOME/depphunter/config.yaml`, or the platform equivalent); the
 project configuration `.depphunter.yaml`; the `DEPPHUNTER_*` environment
-variables (`ADDR`, `OPEN`, `EXCLUDE`, `MAX_FILE_SIZE`, `THEME`, `COLOR_BY`,
+variables (`ADDR`, `OPEN`, `EXCLUDE`, `MAX_FILE_SIZE`, `MAX_FILES`,
+`MAX_DIRS`, `MAX_BYTES`, `MAX_SYMBOLS`, `MAX_TIME`, `MAX_MEMORY`, `THEME`,
+`COLOR_BY`,
 `HEIGHT_SCALE`, `STYLE`, `SHOW_STD`, `EXPAND_DEPTH`, `TOOL`, `WATCH`, `CACHE`,
 `EDITOR`, `PYTHON`, `HISTORY`, `HISTORY_COMMITS`, `RESOLVE_DEPTH`, `ONLINE`,
 `EXPLAIN`, `VULNS`, `LINKS`, `LSP`, `LSP_TIMEOUT`, and the comma-separated
@@ -329,8 +338,10 @@ the file `go env -w` writes.
 
 The project configuration arrives with the repository, so only the settings
 on an allow-list are read from it: every setting except `editor` (a command
-depphunter executes), `online`, `python` and `trust_indexes`, and its
-`findings` paths must stay inside the repository. A setting added later is
+depphunter executes), `online`, `python`, `trust_indexes` and the budgets of
+[Large trees](#large-trees) (`max_files`, `max_dirs`, `max_bytes`,
+`max_symbols`, `max_time`, `max_memory`), and its `findings` paths must stay
+inside the repository. A setting added later is
 user-only until it is put on the list. A file passed with `--config` is trusted
 like the user configuration, and must exist.
 
@@ -377,6 +388,58 @@ analyzed, re-analyzes once changes have settled for 300 ms, and pushes the
 resulting map to the browser, which preserves the current expansion, selection
 and filters and briefly highlights the files that changed.
 
+### Large trees
+
+depphunter maps one project, but nothing stops it being pointed at a home
+directory, a monorepo of monorepos or `/`. Every analysis is therefore held to
+budgets, and what they leave out is shown rather than dropped silently:
+
+| Budget                      | Flag            | Default            | Setting       |
+|-----------------------------|-----------------|--------------------|---------------|
+| files analyzed              | `--max-files`   | 100 000            | `max_files`   |
+| directories entered         | `--max-dirs`    | 50 000             | `max_dirs`    |
+| bytes of files read, in all | `--max-bytes`   | 1 GiB              | `max_bytes`   |
+| symbols on the map          | `--max-symbols` | 200 000            | `max_symbols` |
+| time the analysis takes     | `--max-time`    | 5 minutes          | `max_time`    |
+| soft memory limit           | `--max-memory`  | derived, see below | `max_memory`  |
+
+`0` turns a budget off (for `--max-memory`, `0` derives the limit and `-1`
+sets none). The budgets come from flags, `DEPPHUNTER_*` variables and the user
+configuration only; a repository's `.depphunter.yaml` cannot raise them.
+
+When a budget is reached:
+
+- **Files, directories, bytes.** The scan takes files shallowest first, walking
+  breadth first (or taking git's listing in order of depth), and stops taking
+  them at the budget. The top of the tree is whole; each directory counts what
+  was left out of it, and its side panel says so ("1 200 more files not
+  analyzed", "3 directories not entered").
+- **Symbols.** Every file is still parsed and its imports resolved; only the
+  first symbols found go on the map.
+- **Time, memory.** The analysis stops where it is and the map shows what it
+  had by then.
+
+The run never fails for a budget: the map opens with a banner listing what was
+left out, and the log has a `warning:` line for each (which the VS Code
+extension shows as a notification). The extraction cache keeps the entries of
+the files a run cut short did not reach.
+
+The memory limit is `--max-memory` when given, else `GOMEMLIMIT`, else three
+quarters of the smaller of the process's cgroup limit (a container's or a
+systemd scope's) and the machine's memory, else 4 GiB. The Go runtime collects
+harder as the heap nears it, and when the live heap passes half of it the
+analysis stops; the other half is for encoding and serving the graph.
+
+On a tree without git, the walk never follows a symbolic link (a link back up
+the tree or to `/` cannot loop it), never opens a socket, named pipe or device,
+stays on the file system of the root (`/proc`, network shares and other mounts
+are not entered), and skips what it cannot read. Where it reaches the home
+directory it also skips what package managers, toolchains, editors and
+desktops keep there - `.local`, `.config`, `.npm`, `.cargo`, `.rustup`, `.m2`,
+`go/pkg`, `snap`, `Library` and the like - on top of the
+built-in ignore list. The log counts what was skipped.
+Run on a home directory or a file system root, depphunter warns and goes on.
+
 ### Exports
 
 `--export` (or the **Export** menu in the browser) writes:
@@ -419,7 +482,7 @@ set.
 | `GET /api/export?format=&ui=`                          | `json`, `graphml`, `dot` or `html`; `ui` is the view (JSON) an `html` export opens with                                      |
 | `GET /api/resolution?format=`                          | how the dependencies were resolved: `json` (default), `md` or `text`                                                         |
 | `GET /api/events`                                      | Server-Sent Events: `graph`, `history`, `references`, `findings`, `selection`, `backpack`                                    |
-| -----------------------------                          | -------------------------------------------------------------------------------------------                                  |
+|--------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------|
 | `POST /api/selection`                                  | `{"id": "f:src/main.go", "origin": "…"}`; the map follows                                                                    |
 | `GET /api/backpack?format=`                            | the collected findings as `json`, `csv` or `md`                                                                              |
 | `PUT /api/backpack`                                    | `{"items": [...], "origin": "…"}`; replaces the contents                                                                     |
@@ -755,7 +818,7 @@ point where the map occupies roughly a third of the view. In walk mode the
 walker may travel 3 units out over the water and 12 units above the tallest
 building.
 
-|                           |                                                                          |
+|---------------------------|--------------------------------------------------------------------------|
 |---------------------------|--------------------------------------------------------------------------|
 | Drag / right-drag / wheel | pan, orbit, zoom                                                         |
 | Click / double-click      | select, expand or collapse; double-click on open ground enters walk mode |
@@ -774,7 +837,7 @@ building.
 | Legend click              | show or hide a language                                                  |
 | Pin click                 | read the findings recorded on a building                                 |
 
-|                      |                                                                                                                   |
+|----------------------|-------------------------------------------------------------------------------------------------------------------|
 |----------------------|-------------------------------------------------------------------------------------------------------------------|
 | Find in the details  | search a file's source: every match highlighted, `Enter`/`Shift+Enter` or `↓`/`↑` step through them, `Esc` clears |
 | `+` beside a finding | add it to the backpack                                                                                            |
@@ -790,7 +853,7 @@ building.
 
 In walk mode:
 
-|                         |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+|-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 |-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Mouse                   | look. The pointer is captured at the reticle; `Esc` releases it and a click on the map captures it again. Where it cannot be captured at all — a frame that withholds the pointer lock — walk mode reports this once, and a click then uses the tool rather than requesting the lock again                                                                                                                                                                                                                                                                                                                 |
 | `R`                     | the tool wheel: every tool at once, the primary ones down its right side and the secondary ones down its left, with an empty left hand at the bottom. Hold `R`, point with the mouse and release; or tap `R` to leave it up and take what is under the cursor with `R`, `Enter` or a click. `Esc`, the right button, or releasing with the cursor still in the middle changes nothing. While it is up the walker is held where they stand and the city behind it is blurred: nothing moves them, spends a tank or bites them, so changing hands costs no time. Pointing at a tool already in hand keeps it |
