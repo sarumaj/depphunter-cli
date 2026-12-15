@@ -407,8 +407,13 @@ held:
   when they fit and otherwise shares the budget max-min fair (`fairShare`), so
   neither plugin order nor file order decides who gets symbols. The symbols
   held back are charged to the memory guard before each plugin
-  (`pendingBytes`, `symbolNodeBytes`, measured), and `placeSymbols` reads the
-  guard every `placeCheckEvery` nodes.
+  (`pendingBytes`: `symbolNodeBytes` plus the path, measured), and `Run` hands
+  `placeSymbols` the guard, read every `placeCheckEvery` nodes. `Heap.Cause`
+  says whether the allowance, the ceiling or that charge stopped it.
+- What follows the analysis is streamed, never built whole: `graph.EncodeJSON`
+  writes the export a node at a time, and `server.newSnapshot` streams it into
+  gzip, fingerprinting it on the way, and keeps only that; `encoded.serve`
+  decompresses for a client that does not take gzip.
 - `guard.NewHeap` collects garbage and takes the live heap
   (`/gc/heap/live:bytes`) as its baseline when the run starts, and reads it
   every 50 ms and between plugins. A `--watch` re-analysis is given the first
@@ -420,8 +425,9 @@ held:
   entries of files it did not reach survive to the next run; one short of
   symbols only prunes as usual.
 - Under `--watch`, `app.reanalyze` does not replace a map with a stopped one
-  that read a smaller share of the same files (`notBetter`: `coverage`,
-  `filesChanged`). It publishes why with `server.SetStatus` (the `status`
+  that read a smaller share of the same files and missed an edit
+  (`notBetter`: `coverage`, `filesChanged`, `editsRead` against
+  `Stats.ReadFiles`). It publishes why with `server.SetStatus` (the `status`
   event, and a stream's greeting), logs `warning: map not updated: …` when the
   reason changes (`app.setStatus`), and resyncs the watcher all the same.
   `internal/app/serve_test.go` drives it with an analysis of its own
