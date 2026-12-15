@@ -143,6 +143,37 @@ func TestHeapWithAnAllowance(t *testing.T) {
 	}
 }
 
+// The baseline is what is live after a garbage collection, not at the last one; and
+// however much a run is allowed, it is stopped before HeapCeiling of the limit.
+//
+// Verifies: REQ-LANG-037
+func TestHeapBaselineAndCeiling(t *testing.T) {
+	real := collect
+	t.Cleanup(func() { collect = real })
+	collected := false
+	collect = func() { collected = true }
+	// 800 live before the collection, 100 after it.
+	h := NewHeap(1000, 0, func() uint64 {
+		if collected {
+			return 100
+		}
+		return 800
+	})
+	if h.Allowance() != 450 {
+		t.Errorf("allowance %d, want half of the 900 left after the collection", h.Allowance())
+	}
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	live := uint64(800)
+	h = NewHeap(1000, 500, func() uint64 { return live }) // 800 + 500 is past the limit
+	if live = 900; h.Check(stop) {
+		t.Error("stopped at the ceiling of 900")
+	}
+	if live = 901; !h.Check(stop) || ctx.Err() == nil {
+		t.Error("not stopped past the ceiling of 900, short of the 1300 allowed")
+	}
+}
+
 // Verifies: REQ-LANG-037
 func TestApplySetsTheRuntimeLimit(t *testing.T) {
 	real := setMemoryLimit

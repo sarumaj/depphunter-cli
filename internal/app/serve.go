@@ -135,12 +135,10 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 	a.warnPartial(g, stats, false)
 	// Implements: REQ-LANG-036
 	if reason := notBetter(a.shown, g); reason != "" {
-		message := "map not updated: " + reason
-		log.Printf("warning: %s", message)
-		mapServer.SetStatus(message)
+		a.setStatus(mapServer, "map not updated: "+reason)
 		return
 	}
-	mapServer.SetStatus("")
+	a.setStatus(mapServer, "")
 	mapServer.SetResolution(stats.Resolution)
 	if err := a.cache.Save(); err != nil {
 		log.Printf("cache not saved: %v", err)
@@ -158,32 +156,69 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 	a.runLoaders(l, g, changed)
 }
 
+// setStatus publishes why the map is not the latest analysis ("" when it is), and
+// logs it when it changes: the VS Code extension shows every such line, and one per
+// save would be a notification per save.
+func (a *app) setStatus(mapServer *server.Server, message string) {
+	if message != "" && message != a.status {
+		log.Printf("warning: %s", message)
+	}
+	a.status = message
+	mapServer.SetStatus(message)
+}
+
 // notBetter says why next, an analysis the time limit or the memory guard stopped,
-// should not replace shown: it is missing more than shown is (files left out,
-// directories not entered, files not measured or parsed). "" when it should: it was
-// not stopped - what the budgets leave out is the same from one run to the next, and
-// a change of it is the project's - or it is missing no more. A map is never swapped
-// for one a stop made worse, and a stopped one is replaced by one no worse.
+// should not replace shown, or "" when it should. It should when it was not stopped -
+// what the budgets leave out is the project's to change - when the project's files
+// changed, since a map of files that are gone is worse than any cut of the ones that
+// are there, or when it covers at least as much of the project as shown does. The
+// reason is worded the same each time, so that it is told once, not on every save.
 //
 // Implements: REQ-LANG-036
 func notBetter(shown, next *graph.Graph) string {
 	if next.Partial == nil || next.Partial.Stopped == "" || shown == nil {
 		return ""
 	}
-	if missing(next) <= missing(shown) {
+	if filesChanged(shown, next) || coverage(next) >= coverage(shown) {
 		return ""
 	}
-	return fmt.Sprintf("the re-analysis stopped at its %s limit with %d files and directories missing, more than the %d of the map shown",
-		next.Partial.Stopped, missing(next), missing(shown))
+	return fmt.Sprintf("the re-analysis stopped at its %s limit and covers less of the project than the map shown", next.Partial.Stopped)
 }
 
-// missing is what g lacks of the project: files left out, directories not entered,
-// and files on it that were not measured or parsed.
-func missing(g *graph.Graph) int {
-	if g.Partial == nil {
-		return 0
+// coverage is the share of the project g has read: the files on it that were read
+// (measured and parsed), of the files on it and the files a budget left out.
+// Directories a budget did not enter are not counted, since their files are not.
+func coverage(g *graph.Graph) float64 {
+	files := 0
+	for range g.Of(graph.KindFile) {
+		files++
 	}
-	return g.Partial.Files + g.Partial.Directories + g.Partial.Unread
+	if g.Partial == nil {
+		return 1
+	}
+	total := files + g.Partial.Files
+	if total == 0 {
+		return 1
+	}
+	return float64(files-g.Partial.Unread) / float64(total)
+}
+
+// filesChanged reports whether next holds a file shown does not, or shown one that
+// next does not - unless next missed directories, where a file it lacks may only be
+// one it did not reach.
+func filesChanged(shown, next *graph.Graph) bool {
+	paths := map[string]bool{}
+	for n := range shown.Of(graph.KindFile) {
+		paths[n.Path] = true
+	}
+	found := 0
+	for n := range next.Of(graph.KindFile) {
+		if !paths[n.Path] {
+			return true
+		}
+		found++
+	}
+	return found < len(paths) && (next.Partial == nil || next.Partial.Directories == 0)
 }
 
 // watchDirectories lists the directories holding analyzed files: ignored trees are not watched.

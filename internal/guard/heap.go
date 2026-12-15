@@ -16,6 +16,15 @@ import (
 // analysis's to answer for, and is not counted against it.
 const HeapShare = 0.5
 
+// HeapCeiling is the share of the limit the live heap may never be let reach, however
+// much a run was allowed: a --watch re-analysis, given the first analysis's
+// allowance on top of the map it replaces, would otherwise be let grow past the limit
+// itself, where the runtime only collects garbage harder and the cgroup kills.
+const HeapCeiling = 0.9
+
+// collect is the runtime's garbage collection, which tests replace.
+var collect = runtime.GC
+
 // Heap watches the live heap of an analysis against its memory limit. A nil *Heap
 // watches nothing, which is what a run without a limit gets.
 type Heap struct {
@@ -42,14 +51,15 @@ func NewHeap(limit int64, allowance uint64, read func() uint64) *Heap {
 	if read == nil {
 		read = LiveHeap
 	}
-	runtime.GC()
+	collect()
 	baseline := read()
 	if allowance == 0 {
 		if uint64(limit) > baseline {
 			allowance = uint64(float64(uint64(limit)-baseline) * HeapShare)
 		}
 	}
-	return &Heap{threshold: baseline + allowance, allowance: allowance, read: read}
+	threshold := min(baseline+allowance, uint64(float64(limit)*HeapCeiling))
+	return &Heap{threshold: threshold, allowance: allowance, read: read}
 }
 
 // Allowance is how much the analysis may add to the live heap; 0 for a nil Heap.
@@ -62,8 +72,13 @@ func (h *Heap) Allowance() uint64 {
 
 // Check stops the analysis with ErrMemory when the live heap has passed the
 // threshold, and reports whether it did.
-func (h *Heap) Check(stop context.CancelCauseFunc) bool {
-	if h == nil || h.read() <= h.threshold {
+func (h *Heap) Check(stop context.CancelCauseFunc) bool { return h.CheckWith(stop, 0) }
+
+// CheckWith is Check with extra bytes the analysis is committed to allocating but has
+// not yet - the graph nodes of the symbols it holds back until every plugin has run -
+// counted as though they were live.
+func (h *Heap) CheckWith(stop context.CancelCauseFunc, extra uint64) bool {
+	if h == nil || h.read()+extra <= h.threshold {
 		return false
 	}
 	stop(ErrMemory)

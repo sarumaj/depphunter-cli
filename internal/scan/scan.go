@@ -442,7 +442,7 @@ func gitFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, er
 			seen = map[string]bool{}
 		}
 		cut := false
-		err := gitList(ctx, root, arguments, func(p string) bool {
+		err := listGit(ctx, root, arguments, func(p string) bool {
 			if seen != nil {
 				if seen[p] {
 					return true
@@ -496,6 +496,9 @@ func gitFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, er
 	}
 	return entries, nil
 }
+
+// listGit is gitList, which tests replace to see what git is asked.
+var listGit = gitList
 
 // gitList runs git with arguments and hands each NUL-terminated path it writes to
 // each, as it writes it, until each returns false; git is then stopped.
