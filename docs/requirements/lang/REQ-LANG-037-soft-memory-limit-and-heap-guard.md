@@ -1,0 +1,53 @@
+---
+id: REQ-LANG-037
+title: Soft memory limit and heap guard
+scope: lang
+type: functional
+priority: must
+status: implemented
+source:
+  - README.md Large trees
+verification:
+  - unit
+  - integration
+---
+
+## Statement
+
+The system **shall** set the Go runtime's soft memory limit to, in order of
+precedence: `--max-memory` in bytes; `GOMEMLIMIT` when set; three quarters of
+the smaller of the tightest memory limit of the process's cgroup and its
+ancestors (cgroup v2 `memory.max`, v1 `memory.limit_in_bytes`) and the
+machine's memory; or 4 GiB where none is known. `--max-memory -1` **shall** set
+no limit. While an analysis runs, the system **shall** watch the live heap
+and, when it exceeds half of the limit, **shall** stop the analysis and return
+what it has as a partial result (REQ-LANG-036), with a warning naming the limit
+and where it came from. Parallel work **shall** stay bounded: no stage runs
+more workers than there are CPUs (or a fixed number for network requests), and
+a directory is read in batches.
+
+## Rationale
+
+The Go runtime does not know a cgroup's limit; without a soft limit it lets the
+heap grow until the kernel kills the process, with nothing written and nothing
+said. With one it collects harder as the limit nears, and the guard turns the
+remaining risk into a partial map. Half is left for what follows the analysis
+with the graph still held - encoding the JSON, compressing it and serving it -
+which measured about as much again as the graph.
+
+## Acceptance criteria
+
+1. The flag, `GOMEMLIMIT`, a scope's limit inside a tighter slice, a cgroup v1
+   limit, a cgroup larger than the machine, and nothing at all each give the
+   limit stated.
+2. The guard does not stop the analysis at half the limit, and stops it just
+   over half, between stages and by itself while one runs.
+3. An analysis whose heap is over half the limit stops before parsing and
+   gives a partial graph with every scanned file on it.
+
+## Notes
+
+Measured on a 96 587-file synthetic tree under a 1.5 GB cgroup: without the
+budgets the process was killed; with them it completed at 0.84 GB. Under a
+600 MB cgroup (a 450 MiB limit) the guard stopped the analysis with 9 963 files
+parsed and the run completed at 0.45 GB.

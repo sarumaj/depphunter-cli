@@ -42,6 +42,19 @@ export function fileSize(bytes) {
   return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
 
+/**
+ * What a budget of the analysis left out (graph.partial), as sentences for the banner
+ * over the map: one per budget reached, in the order the analysis reached them. None
+ * when the analysis left out nothing.
+ * Implements: REQ-MAP-067
+ */
+export function partialNotes(partial) {
+  return (partial?.warnings || []).map(w => {
+    const s = String(w).trim();
+    return s && s[0].toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? '' : '.');
+  }).filter(Boolean);
+}
+
 // Implements: REQ-MAP-059, REQ-MAP-008, REQ-MAP-010
 export function buildModel(graph) {
   const byId = new Map();

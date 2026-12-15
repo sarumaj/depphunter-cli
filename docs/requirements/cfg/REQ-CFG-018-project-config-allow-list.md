@@ -22,8 +22,10 @@ The project-settable keys are `addr`, `open`, `exclude`, `max_file_size`,
 `watch`, `cache`, `history`, `history_commits`, `resolve_depth`, `explain`,
 `private`, `findings` (confined to paths inside the repository), `vulns`,
 `links`, `lsp`, `lsp_timeout` and `ui`. The user-only keys are `editor`
-(REQ-CFG-010), `online` (REQ-SUP-020), `python` (REQ-PY-015) and
-`trust_indexes` (REQ-SUP-043).
+(REQ-CFG-010), `online` (REQ-SUP-020), `python` (REQ-PY-015),
+`trust_indexes` (REQ-SUP-043), and the analysis budgets `max_files`,
+`max_dirs`, `max_bytes`, `max_symbols`, `max_time` (REQ-LANG-035) and
+`max_memory` (REQ-LANG-037).
 
 ## Rationale
 

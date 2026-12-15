@@ -143,6 +143,9 @@ class Fake {
 const fakes = new Map();
 const spawned = [];
 
+// Lines the next fake server logs before it says where it is serving.
+let preamble = '';
+
 const realSpawn = childProcess.spawn;
 function fakeSpawn(bin, args) {
   const root = args.at(-1);
@@ -159,7 +162,10 @@ function fakeSpawn(bin, args) {
     setImmediate(() => child.emit('exit', null, 'SIGTERM'));
     return true;
   };
+  const before = preamble;
+  preamble = '';
   fake.server.listen(0, '127.0.0.1', () => {
+    child.stdout.write(before);
     child.stdout.write(`level=INFO msg="serving at http://127.0.0.1:${fake.server.address().port}/?token=${'0'.repeat(48)}"\n`);
   });
   return child;
@@ -282,6 +288,17 @@ describe('the panel and the commands, against a stand-in server', () => {
     assert.strictEqual(spawned.at(-1).at(-1), nested, 'the server was started for another folder');
     assert.ok(provider('depphunter.maps').getChildren().some(u => u.fsPath === nested),
       'the Maps view does not list the folder that was mapped');
+    await stop(nested);
+  });
+
+  // Verifies: REQ-EXT-039
+  it('tells the user what the analysis left out, as the server warned', async () => {
+    const mark = stub.calls.length;
+    preamble = 'depphunter: analyzed …\ndepphunter: warning: the scan stopped at 100000 files (--max-files): 5 files and 0 directories were left out\n';
+    await open(nested);
+    const [warning] = since(mark, 'warning');
+    assert.ok(warning, 'no warning was shown');
+    assert.match(warning[1], /sub: the scan stopped at 100000 files \(--max-files\)/);
     await stop(nested);
   });
 

@@ -86,8 +86,20 @@ type Config struct {
 	Open        bool     `yaml:"open" mapstructure:"open"`
 	Exclude     []string `yaml:"exclude" mapstructure:"exclude"`
 	MaxFileSize int64    `yaml:"max_file_size" mapstructure:"max_file_size"`
-	Watch       bool     `yaml:"watch" mapstructure:"watch"`
-	Cache       bool     `yaml:"cache" mapstructure:"cache"`
+	// The budgets that keep one analysis within what the machine can hold, each 0 for
+	// none: files listed, directories entered, bytes of files read, symbols on the
+	// graph and the time the analysis may take. MaxMemory is the soft memory limit in
+	// bytes: 0 derives one (internal/guard), -1 sets none.
+	//
+	// Implements: REQ-LANG-035, REQ-LANG-037
+	MaxFiles       int           `yaml:"max_files" mapstructure:"max_files"`
+	MaxDirectories int           `yaml:"max_dirs" mapstructure:"max_dirs"`
+	MaxBytes       int64         `yaml:"max_bytes" mapstructure:"max_bytes"`
+	MaxSymbols     int           `yaml:"max_symbols" mapstructure:"max_symbols"`
+	MaxTime        time.Duration `yaml:"max_time" mapstructure:"max_time"`
+	MaxMemory      int64         `yaml:"max_memory" mapstructure:"max_memory"`
+	Watch          bool          `yaml:"watch" mapstructure:"watch"`
+	Cache          bool          `yaml:"cache" mapstructure:"cache"`
 	// History reads git history (up to HistoryCommits commits) for the history overlay.
 	History        bool `yaml:"history" mapstructure:"history"`
 	HistoryCommits int  `yaml:"history_commits" mapstructure:"history_commits"`
@@ -179,6 +191,11 @@ func Default() Config {
 		HistoryCommits:  10000,
 		LSPTimeout:      5 * time.Minute,
 		MaxFileSize:     2 << 20,
+		MaxFiles:        100_000,
+		MaxDirectories:  50_000,
+		MaxBytes:        1 << 30,
+		MaxSymbols:      200_000,
+		MaxTime:         5 * time.Minute,
 		UI:              UI{Theme: "auto", ColorBy: "language", HeightScale: "sqrt", Style: "city"},
 	}
 }
@@ -193,6 +210,14 @@ func RegisterFlags(flags *pflag.FlagSet) {
 	flags.Bool("no-open", false, "do not open the browser")
 	flags.StringArray("exclude", nil, "glob of paths to skip; repeatable")
 	flags.Int64("max-file-size", d.MaxFileSize, "files larger than this many bytes are not read")
+	// Implements: REQ-LANG-035, REQ-LANG-037
+	flags.Int("max-files", d.MaxFiles, "analyze at most this many files; the rest are counted on the map (0 = no limit)")
+	flags.Int("max-dirs", d.MaxDirectories, "enter at most this many directories (0 = no limit)")
+	flags.Int64("max-bytes", d.MaxBytes, "read at most this many bytes of files in all (0 = no limit)")
+	flags.Int("max-symbols", d.MaxSymbols, "put at most this many symbols on the map (0 = no limit)")
+	flags.Duration("max-time", d.MaxTime, "stop the analysis after this long and show what it has (0 = no limit)")
+	flags.Int64("max-memory", d.MaxMemory,
+		"soft memory limit in bytes; the analysis stops at half of it (0 = GOMEMLIMIT, else 3/4 of the cgroup's or the system's memory; -1 = none)")
 	flags.String("theme", d.UI.Theme, "color theme: auto, light, dark")
 	flags.String("color-by", d.UI.ColorBy, "building color: language, size, commits, churn, age, authors")
 	flags.String("height-scale", d.UI.HeightScale, "building height scale: linear, sqrt, log")
@@ -243,6 +268,8 @@ func RegisterFlags(flags *pflag.FlagSet) {
 // Settings a flag sets directly, by flag name.
 var flagKeys = map[string]string{
 	"addr": "addr", "max-file-size": "max_file_size", "watch": "watch",
+	"max-files": "max_files", "max-dirs": "max_dirs", "max-bytes": "max_bytes", "max-symbols": "max_symbols",
+	"max-time": "max_time", "max-memory": "max_memory",
 	"history-commits": "history_commits", "resolve-depth": "resolve_depth", "online": "online",
 	"explain": "explain",
 	"lsp":     "lsp", "lsp-timeout": "lsp_timeout", "editor": "editor", "python": "python",
@@ -264,6 +291,8 @@ var negatedFlags = map[string]string{
 // Implements: REQ-CFG-006
 var environmentKeys = map[string]string{
 	"addr": "ADDR", "open": "OPEN", "max_file_size": "MAX_FILE_SIZE", "watch": "WATCH", "cache": "CACHE",
+	"max_files": "MAX_FILES", "max_dirs": "MAX_DIRS", "max_bytes": "MAX_BYTES", "max_symbols": "MAX_SYMBOLS",
+	"max_time": "MAX_TIME", "max_memory": "MAX_MEMORY",
 	"history": "HISTORY", "history_commits": "HISTORY_COMMITS", "resolve_depth": "RESOLVE_DEPTH", "online": "ONLINE",
 	"explain": "EXPLAIN",
 	"vulns":   "VULNS", "links": "LINKS", "lsp": "LSP", "lsp_timeout": "LSP_TIMEOUT",
@@ -384,6 +413,8 @@ func Load(flags *pflag.FlagSet, arguments []string, userDirectory string) (Confi
 func setDefaults(v *viper.Viper, d Config) {
 	for key, value := range map[string]any{
 		"addr": d.Address, "open": d.Open, "exclude": d.Exclude, "max_file_size": d.MaxFileSize,
+		"max_files": d.MaxFiles, "max_dirs": d.MaxDirectories, "max_bytes": d.MaxBytes, "max_symbols": d.MaxSymbols,
+		"max_time": d.MaxTime, "max_memory": d.MaxMemory,
 		"watch": d.Watch, "cache": d.Cache, "history": d.History, "history_commits": d.HistoryCommits,
 		"resolve_depth": d.ResolveDepth, "online": d.Online, "explain": d.Explain,
 		"findings": d.Findings, "vulns": d.Vulnerabilities, "links": d.Links,
@@ -512,6 +543,14 @@ var userOnlyKeys = map[string]string{
 	// The whole point of marking an index is that a repository's word for its own
 	// registry is not enough.
 	"trust_indexes": "vouching for an index the repository names (REQ-SUP-043)",
+	// The budgets: a repository could only raise them, and they are the guard
+	// against its own analysis.
+	"max_files":   "how much of this machine's memory and time an analysis may take (REQ-LANG-035)",
+	"max_dirs":    "how much of this machine's memory and time an analysis may take (REQ-LANG-035)",
+	"max_bytes":   "how much of this machine's memory and time an analysis may take (REQ-LANG-035)",
+	"max_symbols": "how much of this machine's memory and time an analysis may take (REQ-LANG-035)",
+	"max_time":    "how much of this machine's memory and time an analysis may take (REQ-LANG-035)",
+	"max_memory":  "how much of this machine's memory an analysis may take (REQ-LANG-037)",
 }
 
 // lowercaseKeys returns m with its keys lowercased. When two keys differ only in case,
@@ -614,6 +653,15 @@ func (c Config) validate() error {
 		func() error {
 			if c.HistoryCommits < 1 {
 				return errors.New("history-commits must be at least 1")
+			}
+			return nil
+		}(),
+		func() error {
+			if c.MaxFiles < 0 || c.MaxDirectories < 0 || c.MaxBytes < 0 || c.MaxSymbols < 0 || c.MaxTime < 0 {
+				return errors.New("max-files, max-dirs, max-bytes, max-symbols and max-time must be 0 (no limit) or more")
+			}
+			if c.MaxMemory < -1 {
+				return errors.New("max-memory must be -1 (none), 0 (derived) or more")
 			}
 			return nil
 		}(),

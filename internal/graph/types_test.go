@@ -35,7 +35,7 @@ var update = flag.Bool("update", false, "rewrite extension/src/graph.ts from gra
 const generated = "extension/src/graph.ts"
 
 // exported are the types the extension reads, in the order they are written out.
-var exported = []string{"Graph", "Node", "Edge"}
+var exported = []string{"Graph", "Node", "Edge", "PartialAnalysis"}
 
 // Verifies: REQ-MOD-013
 func TestGeneratedTypeScriptMatchesTheGoDeclarations(t *testing.T) {

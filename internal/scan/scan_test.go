@@ -207,12 +207,15 @@ func TestWalkSkipsUnreadableDirectories(t *testing.T) {
 		t.Skip("the directory is readable anyway (running as root, or on Windows)")
 	}
 
-	got, err := walkFiles(context.Background(), root)
+	r, err := Run(context.Background(), root, Options{})
 	if err != nil {
 		t.Fatalf("one unreadable directory failed the walk: %v", err)
 	}
-	if len(got) != 1 || got[0] != "a.go" {
+	if got := paths(r.Files); len(got) != 1 || got[0] != "a.go" {
 		t.Errorf("got %v, want [a.go]", got)
+	}
+	if r.Skipped.Unreadable != 1 {
+		t.Errorf("skipped %+v, want one unreadable directory", r.Skipped)
 	}
 }
 

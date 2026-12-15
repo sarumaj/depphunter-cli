@@ -15,6 +15,12 @@ export interface Graph {
   generatedAt: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
+
+  /**
+   * Partial says what the analysis left out to stay within its budgets; absent when
+   * it left out nothing.
+   */
+  partial?: PartialAnalysis;
 }
 
 /**
@@ -134,6 +140,17 @@ export interface GraphNode {
    */
   page?: string;
   repository?: string;
+
+  /**
+   * Omitted is how many files of a directory a budget of the analysis left out
+   * (--max-files and the others), and OmittedDirectories how many of its
+   * subdirectories it did not enter, whose files are not counted. What was left out
+   * of a directory not on the map is counted on the nearest one that is.
+   *
+   * Implements: REQ-LANG-036
+   */
+  omitted?: number;
+  omittedDirs?: number;
 }
 
 /**
@@ -144,4 +161,32 @@ export interface GraphEdge {
   to: string;
   kind: 'import' | 'reference' | 'depends';
   line?: number;
+}
+
+/**
+ * PartialAnalysis is what an analysis left out to stay within its budgets, which the map
+ * shows as a banner and the log as warnings.
+ *
+ * Implements: REQ-LANG-036
+ */
+export interface PartialAnalysis {
+  /**
+   * Warnings say, one sentence each, which budget was reached and what it cost.
+   */
+  warnings: string[];
+
+  /**
+   * Files and Directories are what the scan left out: files listed but not
+   * analyzed, and directories not entered. Symbols are symbols found but not put
+   * on the graph (--max-symbols).
+   */
+  files?: number;
+  directories?: number;
+  symbols?: number;
+
+  /**
+   * Stopped is "time" or "memory" when the analysis was cut short by its time
+   * limit or by the memory guard.
+   */
+  stopped?: string;
 }

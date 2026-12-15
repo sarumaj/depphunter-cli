@@ -289,9 +289,14 @@ export class Panel {
     const stat = (v, k) => h('div', { class: 'stat' }, h('div', { class: 'v' }, v), h('div', { class: 'k' }, k));
     switch (n.kind) {
       case 'dir':
+        // What a budget of the analysis left out of it is counted here and nowhere
+        // else: those files are not on the map to be counted with the rest.
+        // Implements: REQ-MAP-067
         return h('div', { class: 'stats' },
           stat(fmt.format(n.fileCount), 'files'), stat(fmt.format(n.totalLoc), 'lines'),
-          stat(fmt.format(n.children.filter(c => c.kind === 'dir').length), 'sub-directories'));
+          stat(fmt.format(n.children.filter(c => c.kind === 'dir').length), 'sub-directories'),
+          n.omitted ? stat(fmt.format(n.omitted), 'more files not analyzed') : null,
+          n.omittedDirs ? stat(fmt.format(n.omittedDirs), 'directories not entered') : null);
       case 'file':
         // Nothing read it, so it has a size rather than a count of lines.
         return h('div', { class: 'stats' },

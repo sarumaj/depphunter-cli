@@ -19,6 +19,7 @@ import (
 	"github.com/sarumaj/depphunter-cli/internal/cache"
 	"github.com/sarumaj/depphunter-cli/internal/config"
 	"github.com/sarumaj/depphunter-cli/internal/graph"
+	"github.com/sarumaj/depphunter-cli/internal/guard"
 	"github.com/sarumaj/depphunter-cli/internal/index"
 	"github.com/sarumaj/depphunter-cli/internal/lang/all"
 	"github.com/sarumaj/depphunter-cli/internal/scan"
@@ -57,6 +58,8 @@ type app struct {
 	options        analyze.Options
 	credentials    *auth.Store
 	private        *scope.Private
+	// memory is the soft memory limit the run keeps to, and where it came from.
+	memory guard.Memory
 }
 
 // Run analyzes settings.Root once, and then writes the export --export asked for, or
@@ -64,6 +67,7 @@ type app struct {
 // before calling Run.
 func Run(ctx context.Context, settings config.Config) error {
 	a := newApp(settings)
+	warnBroad(settings.Root)
 	a.wireIndexes()
 	a.options.Trace = a.newReport()
 	g, err := a.analyze(ctx)
@@ -86,12 +90,23 @@ func newApp(settings config.Config) *app {
 			a.cache = cache.Open(a.cacheDirectory, settings.Root)
 		}
 	}
+	home, _ := os.UserHomeDir()
+	// Implements: REQ-LANG-037
+	memory := guard.MemoryLimit(settings.MaxMemory, guard.System())
+	memory.Apply()
 	a.options = analyze.Options{
-		Scan:         scan.Options{Exclude: settings.Exclude, MaxFileSize: settings.MaxFileSize},
+		Scan: scan.Options{
+			Exclude: settings.Exclude, MaxFileSize: settings.MaxFileSize, Home: home,
+			MaxFiles: settings.MaxFiles, MaxDirectories: settings.MaxDirectories, MaxBytes: settings.MaxBytes,
+		},
 		Plugins:      all.Plugins(all.Options{Python: settings.Python, Getenv: os.Getenv}),
 		Cache:        a.cache,
 		ResolveDepth: settings.ResolveDepth,
+		MaxSymbols:   settings.MaxSymbols,
+		MaxTime:      settings.MaxTime,
+		MemoryLimit:  memory.Limit,
 	}
+	a.memory = memory
 	return a
 }
 
@@ -162,11 +177,46 @@ func (a *app) analyze(ctx context.Context) (*graph.Graph, error) {
 	}
 	log.Printf("analyzed %s: %d files (%d parsed, %d cached), %d nodes, %d edges in %s",
 		a.settings.Root, stats.Files, stats.Parsed, stats.Cached, len(g.Nodes), len(g.Edges), time.Since(start).Round(time.Millisecond))
+	a.warnPartial(g, stats)
 	explain(a.settings, stats.Resolution)
 	if err := a.cache.Save(); err != nil {
 		log.Printf("cache not saved: %v", err)
 	}
 	return g, nil
+}
+
+// warnBroad warns when root is a home directory or a file system's root: depphunter
+// maps one project, and such a root holds many, with everything else besides. The
+// run goes on, held to its budgets.
+//
+// Implements: REQ-CLI-012
+func warnBroad(root string) {
+	home, _ := os.UserHomeDir()
+	if what := guard.Broad(root, home); what != "" {
+		log.Printf("warning: %s is %s, not a project: the analysis is held to its budgets (--max-files and the others), "+
+			"and the map shows what they left out", root, what)
+	}
+}
+
+// warnPartial logs what the walk passed over by its own rules, and a warning for
+// every budget the analysis reached. "warning: " starts each such line, which is what
+// the VS Code extension shows the user.
+//
+// Implements: REQ-LANG-034, REQ-LANG-036
+func (a *app) warnPartial(g *graph.Graph, stats analyze.Stats) {
+	if s := stats.Skipped; s.Links+s.Special+s.Mounts+s.Unreadable > 0 {
+		log.Printf("skipped: %d ignored directories, %d symbolic links, %d special files, %d other file systems, %d unreadable directories",
+			s.Ignored, s.Links, s.Special, s.Mounts, s.Unreadable)
+	}
+	if g.Partial == nil {
+		return
+	}
+	for _, w := range g.Partial.Warnings {
+		log.Printf("warning: %s", w)
+	}
+	if g.Partial.Stopped == "memory" {
+		log.Printf("warning: the memory limit of %s came from %s", guard.Bytes(a.memory.Limit), a.memory.Source)
+	}
 }
 
 // explain writes the resolution report when --explain asked for it, wherever the log

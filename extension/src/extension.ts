@@ -569,6 +569,15 @@ async function launching(folder: { root: string; name: string }, cancel: vscode.
     // it reports its own failures to the log.
     await attach(session);
     refreshStatus();
+    // A budget of the analysis reached, or a root that is a whole home directory:
+    // the map is of part of the tree, and the user should hear so here, not only in
+    // the log. Not awaited: the map is open already.
+    // Implements: REQ-EXT-039
+    if (running.warnings.length) {
+      void vscode.window.showWarningMessage(
+        `depphunter for ${folder.name}: ${running.warnings.join('; ')}`, 'Show Log',
+      ).then(answer => { if (answer === 'Show Log') log.show(); });
+    }
     return sessions.get(folder.root) === session ? session : undefined;
   } catch (err) {
     if (err instanceof vscode.CancellationError) return undefined;
