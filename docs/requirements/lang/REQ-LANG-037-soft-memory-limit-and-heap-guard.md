@@ -20,8 +20,10 @@ the smaller of the tightest memory limit of the process's cgroup and its
 ancestors (cgroup v2 `memory.max`, v1 `memory.limit_in_bytes`) and the machine's
 memory; or 4 GiB where none is known. `--max-memory -1` **shall** set no limit.
 While an analysis runs, the system **shall** watch the live heap and, when it
-has grown past what was live when the analysis started by more than half of what
-was then left under the limit, **shall** stop the analysis and return what it
+has grown past what was live when the analysis started (after a garbage
+collection) by more than half of what was then left under the limit - for a
+`--watch` re-analysis, by more than the first analysis was allowed - **shall**
+stop the analysis and return what it
 has as a partial result (REQ-LANG-036), with a warning naming the limit and
 where it came from. Parallel work **shall** stay bounded: no stage runs more
 workers than there are CPUs (or a fixed number for network requests), and a
@@ -35,8 +37,9 @@ said. With one it collects harder as the limit nears, and the guard turns the
 remaining risk into a partial map. Half is left for what follows the analysis
 with the graph still held - encoding the JSON, compressing it and serving it -
 which measured about as much again as the graph. Under `--watch` the map being
-replaced is still live while the next analysis runs; measured from zero, it
-would stop the re-analysis early and swap a whole map for a partial one.
+replaced is still live while the next analysis runs; measured from zero it
+would stop the re-analysis early, and measured from what is left beside it,
+every re-analysis would get less room than the first and stop on a worse cut.
 
 ## Acceptance criteria
 

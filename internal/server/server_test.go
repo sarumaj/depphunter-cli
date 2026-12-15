@@ -138,7 +138,7 @@ func login(t *testing.T, url string) *http.Client {
 	return c
 }
 
-// Verifies: REQ-WATCH-004, REQ-SRV-016
+// Verifies: REQ-WATCH-004, REQ-SRV-016, REQ-MAP-067
 func TestUpdatePushesEvents(t *testing.T) {
 	s, url, base := start(t)
 	c := login(t, url)
@@ -195,6 +195,16 @@ func TestUpdatePushesEvents(t *testing.T) {
 	}
 	if code, body := get(t, c, base+"/api/graph", nil); code != 200 || !strings.Contains(body, "b.go") {
 		t.Errorf("graph after update: %d %s", code, body)
+	}
+
+	// Why the map shown is not the latest analysis, and that it is again.
+	s.SetStatus("map not updated: stopped")
+	if e := next(); e != `data: {"message":"map not updated: stopped"}` {
+		t.Fatalf("status event: %s", e)
+	}
+	s.SetStatus("")
+	if e := next(); e != `data: {"message":""}` || s.Status() != "" {
+		t.Fatalf("status cleared: %s", e)
 	}
 }
 

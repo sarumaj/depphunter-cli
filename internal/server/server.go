@@ -97,6 +97,8 @@ type Server struct {
 	// It is served rather than announced: nothing on the map is drawn from it, and
 	// the editor asks for it when somebody opens the report.
 	resolution *trace.Report
+	// status says why the map shown is not the latest analysis; "" when it is.
+	status string
 
 	closeOnce sync.Once
 }
@@ -316,6 +318,30 @@ func (s *Server) SetResolution(r *trace.Report) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.resolution = r
+}
+
+// SetStatus publishes why the map shown is not the latest analysis ("" when it is)
+// and tells every browser; one that connects later is told in its greeting.
+//
+// Implements: REQ-MAP-067
+func (s *Server) SetStatus(message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if message == s.status {
+		return
+	}
+	s.status = message
+	data, _ := json.Marshal(struct {
+		Message string `json:"message"`
+	}{message})
+	s.broadcast(event{name: "status", data: data})
+}
+
+// Status is what SetStatus last published.
+func (s *Server) Status() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status
 }
 
 // SetFindings publishes what the scanners said (nil: nothing was found or asked).
@@ -740,7 +766,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if slices.Contains(opens, "links") {
 		s.linkers[channel] = struct{}{}
 	}
-	version, etag, sequence := s.snap.version, s.snap.etag, s.sequence
+	version, etag, sequence, status := s.snap.version, s.snap.etag, s.sequence, s.status
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -762,7 +788,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		ETag     string `json:"etag"`
 		Sequence uint64 `json:"seq"`
 		Resumed  bool   `json:"resumed"`
-	}{version, etag, sequence, resumed(r, sequence)})
+		Status   string `json:"status,omitempty"`
+	}{version, etag, sequence, resumed(r, sequence), status})
 	fmt.Fprintf(w, "retry: 2000\nevent: hello\ndata: %s\n\n", hello)
 	flusher.Flush()
 

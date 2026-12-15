@@ -145,6 +145,8 @@ const spawned = [];
 
 // Lines the next fake server logs before it says where it is serving.
 let preamble = '';
+// The fake servers' processes, by folder, for a test to write more output to.
+const children = new Map();
 
 const realSpawn = childProcess.spawn;
 function fakeSpawn(bin, args) {
@@ -162,6 +164,7 @@ function fakeSpawn(bin, args) {
     setImmediate(() => child.emit('exit', null, 'SIGTERM'));
     return true;
   };
+  children.set(root, child);
   const before = preamble;
   preamble = '';
   fake.server.listen(0, '127.0.0.1', () => {
@@ -299,6 +302,16 @@ describe('the panel and the commands, against a stand-in server', () => {
     const [warning] = since(mark, 'warning');
     assert.ok(warning, 'no warning was shown');
     assert.match(warning[1], /sub: the scan stopped at 100000 files \(--max-files\)/);
+
+    // Once it is serving, only a map that was not updated is worth a notification.
+    const later = stub.calls.length;
+    const child = children.get(nested);
+    child.stdout.write('depphunter: warning: 40 symbols are on the map\n');
+    child.stdout.write('depphunter: warning: map not updated: the re-analysis stopped at its memory limit\n');
+    await until('the later warning', () => since(later, 'warning').length);
+    await settle(50);
+    const shown = since(later, 'warning').map(c => c[1]);
+    assert.deepStrictEqual(shown, ['depphunter for sub: map not updated: the re-analysis stopped at its memory limit']);
     await stop(nested);
   });
 
