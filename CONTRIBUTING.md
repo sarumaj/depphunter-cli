@@ -405,21 +405,27 @@ held:
   is what the edges need. With a budget, the symbols wait in
   `builder.pending` until every plugin has run; `placeSymbols` keeps them all
   when they fit and otherwise shares the budget max-min fair (`fairShare`), so
-  neither plugin order nor file order decides who gets symbols.
+  neither plugin order nor file order decides who gets symbols. The symbols
+  held back are charged to the memory guard before each plugin
+  (`pendingBytes`, `symbolNodeBytes`, measured), and `placeSymbols` reads the
+  guard every `placeCheckEvery` nodes.
 - `guard.NewHeap` collects garbage and takes the live heap
   (`/gc/heap/live:bytes`) as its baseline when the run starts, and reads it
   every 50 ms and between plugins. A `--watch` re-analysis is given the first
-  analysis's allowance (`Options.HeapAllowance`). Tests
+  analysis's allowance (`Options.HeapAllowance`); `HeapCeiling` keeps any
+  threshold under 90 % of the limit. Tests
   swap `heapLive` and `watchEvery` in `internal/analyze` rather than allocate
   their way to a limit.
 - A run the scan's budgets or a stop cut short calls `cache.KeepAll`, so the
   entries of files it did not reach survive to the next run; one short of
   symbols only prunes as usual.
-- Under `--watch`, `app.reanalyze` does not replace a map with one a stop made
-  more incomplete (`notBetter`). It publishes why with `server.SetStatus` (the
-  `status` event, and a stream's greeting), logs `warning: map not updated: …`,
-  and resyncs the watcher all the same. `internal/app/serve_test.go` drives it
-  with an analysis of its own (`app.run`).
+- Under `--watch`, `app.reanalyze` does not replace a map with a stopped one
+  that read a smaller share of the same files (`notBetter`: `coverage`,
+  `filesChanged`). It publishes why with `server.SetStatus` (the `status`
+  event, and a stream's greeting), logs `warning: map not updated: …` when the
+  reason changes (`app.setStatus`), and resyncs the watcher all the same.
+  `internal/app/serve_test.go` drives it with an analysis of its own
+  (`app.run`).
 
 ### The language plugin contract
 
