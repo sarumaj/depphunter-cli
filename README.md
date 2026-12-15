@@ -273,7 +273,7 @@ depphunter --export html -o map.html  # write a self-contained map
 | `--max-files`       | `100000`                  | analyze at most this many files; see [Large trees](#large-trees)                              |
 | `--max-dirs`        | `50000`                   | enter at most this many directories                                                           |
 | `--max-bytes`       | `1073741824`              | read at most this many bytes of files in all                                                  |
-| `--max-symbols`     | `200000`                  | put at most this many symbols on the map                                                      |
+| `--max-symbols`     | `1000000`                 | put at most this many symbols on the map                                                      |
 | `--max-time`        | `5m`                      | stop the analysis after this long and show what it has                                        |
 | `--max-memory`      | *(derived)*               | soft memory limit in bytes; `-1` for none                                                     |
 | `--config`          | `<path>/.depphunter.yaml` | configuration file to read                                                                    |
@@ -399,7 +399,7 @@ budgets, and what they leave out is shown rather than dropped silently:
 | files analyzed              | `--max-files`   | 100 000            | `max_files`   |
 | directories entered         | `--max-dirs`    | 50 000             | `max_dirs`    |
 | bytes of files read, in all | `--max-bytes`   | 1 GiB              | `max_bytes`   |
-| symbols on the map          | `--max-symbols` | 200 000            | `max_symbols` |
+| symbols on the map          | `--max-symbols` | 1 000 000          | `max_symbols` |
 | time the analysis takes     | `--max-time`    | 5 minutes          | `max_time`    |
 | soft memory limit           | `--max-memory`  | derived, see below | `max_memory`  |
 
@@ -413,32 +413,50 @@ When a budget is reached:
   breadth first (or taking git's listing in order of depth), and stops taking
   them at the budget. The top of the tree is whole; each directory counts what
   was left out of it, and its side panel says so ("1 200 more files not
-  analyzed", "3 directories not entered").
-- **Symbols.** Every file is still parsed and its imports resolved; only the
-  first symbols found go on the map.
+  analyzed", "3 directories not entered"). The directory budget only stops new
+  directories from being entered: the ones already counted are read. Walking,
+  it counts the directories entered; through git, the directories that hold a
+  file taken.
+- **Symbols.** Every file is still parsed and its imports resolved; the budget
+  is shared evenly over the files still to come, whatever their language, so
+  every file keeps some of its symbols. The default leaves the 10 000-file
+  reference project of REQ-LANG-029 (about 440 000 symbols) whole.
 - **Time, memory.** The analysis stops where it is and the map shows what it
-  had by then.
+  had by then: files listed but not yet measured are drawn from their size,
+  and files not yet parsed have no imports or symbols; the banner counts both.
 
 The run never fails for a budget: the map opens with a banner listing what was
 left out, and the log has a `warning:` line for each (which the VS Code
-extension shows as a notification). The extraction cache keeps the entries of
-the files a run cut short did not reach.
+extension shows as a notification). A run the scan's budgets, the time limit or
+the memory guard cut short keeps the extraction cache entries of the files it
+did not reach. Under `--watch`, a re-analysis that the time limit or the memory
+guard stopped does not replace a map they did not: the map keeps the previous
+analysis until the next change.
 
 The memory limit is `--max-memory` when given, else `GOMEMLIMIT`, else three
 quarters of the smaller of the process's cgroup limit (a container's or a
-systemd scope's) and the machine's memory, else 4 GiB. The Go runtime collects
-harder as the heap nears it, and when the live heap passes half of it the
-analysis stops; the other half is for encoding and serving the graph.
+systemd scope's `memory.max`; `memory.high` is not read) and the machine's
+memory, else 4 GiB. Where other processes share that limit, three quarters of
+it may still be more than is free. The Go runtime collects harder as the heap
+nears the limit, and an analysis stops once its live heap has grown by half of
+what was left under the limit when it started; the other half is for encoding
+and serving the graph. What was live before - under `--watch`, the map being
+replaced - is not counted against it.
 
-On a tree without git, the walk never follows a symbolic link (a link back up
-the tree or to `/` cannot loop it), never opens a socket, named pipe or device,
-stays on the file system of the root (`/proc`, network shares and other mounts
+Listing a tree, depphunter never follows a symbolic link (a link back up the
+tree or to `/` cannot loop it), never opens a socket, named pipe or device,
+stays on the file system of the root (`/proc`, network shares, other mounts, and
+also btrfs subvolumes and ZFS datasets, which have file systems of their own,
 are not entered), and skips what it cannot read. Where it reaches the home
 directory it also skips what package managers, toolchains, editors and
 desktops keep there - `.local`, `.config`, `.npm`, `.cargo`, `.rustup`, `.m2`,
-`go/pkg`, `snap`, `Library` and the like - on top of the
-built-in ignore list. The log counts what was skipped.
-Run on a home directory or a file system root, depphunter warns and goes on.
+`go/pkg`, `snap`, `Library`, `AppData` and the like - on top of the built-in
+ignore list. These rules hold for git's listing too, where the built-in list
+applies to the files git does not track (a committed `vendor/` stays), and
+git's listing is read as it comes and cut at four times `--max-files`, so a
+home directory under git is never held whole. The log counts what was skipped.
+Run on a home directory, a directory holding one (`/home`) or a file system
+root, depphunter warns and goes on.
 
 ### Exports
 
@@ -482,7 +500,7 @@ set.
 | `GET /api/export?format=&ui=`                          | `json`, `graphml`, `dot` or `html`; `ui` is the view (JSON) an `html` export opens with                                      |
 | `GET /api/resolution?format=`                          | how the dependencies were resolved: `json` (default), `md` or `text`                                                         |
 | `GET /api/events`                                      | Server-Sent Events: `graph`, `history`, `references`, `findings`, `selection`, `backpack`                                    |
-|--------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------|
+| -----------------------------                          | -------------------------------------------------------------------------------------------                                  |
 | `POST /api/selection`                                  | `{"id": "f:src/main.go", "origin": "…"}`; the map follows                                                                    |
 | `GET /api/backpack?format=`                            | the collected findings as `json`, `csv` or `md`                                                                              |
 | `PUT /api/backpack`                                    | `{"items": [...], "origin": "…"}`; replaces the contents                                                                     |
@@ -818,7 +836,7 @@ point where the map occupies roughly a third of the view. In walk mode the
 walker may travel 3 units out over the water and 12 units above the tallest
 building.
 
-|---------------------------|--------------------------------------------------------------------------|
+|                           |                                                                          |
 |---------------------------|--------------------------------------------------------------------------|
 | Drag / right-drag / wheel | pan, orbit, zoom                                                         |
 | Click / double-click      | select, expand or collapse; double-click on open ground enters walk mode |
@@ -837,7 +855,7 @@ building.
 | Legend click              | show or hide a language                                                  |
 | Pin click                 | read the findings recorded on a building                                 |
 
-|----------------------|-------------------------------------------------------------------------------------------------------------------|
+|                      |                                                                                                                   |
 |----------------------|-------------------------------------------------------------------------------------------------------------------|
 | Find in the details  | search a file's source: every match highlighted, `Enter`/`Shift+Enter` or `↓`/`↑` step through them, `Esc` clears |
 | `+` beside a finding | add it to the backpack                                                                                            |
@@ -853,7 +871,7 @@ building.
 
 In walk mode:
 
-|-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|                         |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 |-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Mouse                   | look. The pointer is captured at the reticle; `Esc` releases it and a click on the map captures it again. Where it cannot be captured at all — a frame that withholds the pointer lock — walk mode reports this once, and a click then uses the tool rather than requesting the lock again                                                                                                                                                                                                                                                                                                                 |
 | `R`                     | the tool wheel: every tool at once, the primary ones down its right side and the secondary ones down its left, with an empty left hand at the bottom. Hold `R`, point with the mouse and release; or tap `R` to leave it up and take what is under the cursor with `R`, `Enter` or a click. `Esc`, the right button, or releasing with the cursor still in the middle changes nothing. While it is up the walker is held where they stand and the city behind it is blurred: nothing moves them, spends a tank or bites them, so changing hands costs no time. Pointing at a tool already in hand keeps it |

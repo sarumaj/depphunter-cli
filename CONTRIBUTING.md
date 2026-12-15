@@ -386,8 +386,11 @@ Nothing in that chain is per-file streaming, so the guard
 held:
 
 - `scan.Run` applies the budgets on files, directories and bytes while it lists,
-  breadth first (git's listing is sorted by depth first), so a budget reached
-  keeps the top of the tree. It counts what it left out on the nearest
+  breadth first (git's listing, read as a stream and cut at four times the file
+  budget, is sorted by depth first), so a budget reached keeps the top of the
+  tree. Both listers share `rules`: the exclude globs, the home directory's
+  list and the root's file system. A stop keeps what was listed, unmeasured
+  (`Result.Unmeasured`). It counts what it left out on the nearest
   directory that holds a file it kept (`Result.Omitted`,
   `Result.OmittedDirectories`); the builder copies the counts onto those
   directory nodes, so they are bounded by the directories on the map.
@@ -399,12 +402,17 @@ held:
   `work`, and on its return check the run's context for an error first.
 - The symbol budget is applied where symbols become nodes
   (`builder.fileResult`): every file is still parsed and resolved, since that
-  is what the edges need.
-- `guard.NewHeap` reads the live heap (`/gc/heap/live:bytes`) every 50 ms and
-  between plugins. Tests swap `heapLive` in `internal/analyze` for a function
-  of their own rather than allocate their way to a limit.
-- A partial run calls `cache.KeepAll`, so the entries of files it did not reach
-  survive to the next run.
+  is what the edges need. What is left of it is shared evenly over the claimed
+  files still to come, so plugin order does not decide who gets symbols.
+- `guard.NewHeap` takes the live heap (`/gc/heap/live:bytes`) when the run
+  starts as its baseline, and reads it every 50 ms and between plugins. Tests
+  swap `heapLive` and `watchEvery` in `internal/analyze` rather than allocate
+  their way to a limit.
+- A run the scan's budgets or a stop cut short calls `cache.KeepAll`, so the
+  entries of files it did not reach survive to the next run; one short of
+  symbols only prunes as usual.
+- Under `--watch`, `app.reanalyze` does not replace a map with one a stop cut
+  short (`stoppedShort`).
 
 ### The language plugin contract
 
