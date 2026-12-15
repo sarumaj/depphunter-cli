@@ -22,10 +22,14 @@ memory; or 4 GiB where none is known. `--max-memory -1` **shall** set no limit.
 While an analysis runs, the system **shall** watch the live heap and, when it
 has grown past what was live when the analysis started (after a garbage
 collection) by more than half of what was then left under the limit - for a
-`--watch` re-analysis, by more than the first analysis was allowed - **shall**
-stop the analysis and return what it
+`--watch` re-analysis, by more than the first analysis was allowed - or has
+reached 90 % of the limit, whichever comes first, **shall** stop the analysis
+and return what it
 has as a partial result (REQ-LANG-036), with a warning naming the limit and
-where it came from. Parallel work **shall** stay bounded: no stage runs more
+where it came from. The symbols held back until every plugin has run **shall**
+be counted as the graph nodes they will become (400 bytes each) when the guard
+is read between plugins, and the guard **shall** be read while they are placed.
+Parallel work **shall** stay bounded: no stage runs more
 workers than there are CPUs (or a fixed number for network requests), and a
 directory is read in batches.
 
@@ -54,6 +58,13 @@ every re-analysis would get less room than the first and stop on a worse cut.
 4. An analysis whose heap grows over its share stops before parsing and gives
    a partial graph with every scanned file on it; one whose heap was that size
    before it started is not stopped.
+5. The baseline is read after a garbage collection; a threshold allowed past
+   90 % of the limit stops at 90 %.
+6. One plugin's 100 symbols, 40 000 bytes as nodes, stop the analysis before
+   the next plugin under an allowance of 30 000 bytes; placing symbols stops
+   when the guard says so, and counts what it did not place.
+7. On a 100 000-file tree of 1.37 million symbols under a 900 MB cgroup, the
+   analysis stops for memory and the JSON export is written.
 
 ## Notes
 

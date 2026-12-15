@@ -159,6 +159,7 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 		options.Indexes = nil
 	}
 	b := newBuilder(root, files, options)
+	b.heapAllowance = stats.HeapAllowance
 	// After a stop, what was claimed but never parsed is counted.
 	claimed := 0
 	for _, p := range options.Plugins {
@@ -170,7 +171,9 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 	}
 	counts := &counts{}
 	for _, p := range options.Plugins {
-		if heap.Check(stop) || work.Err() != nil {
+		// The symbols held back are graph nodes still to be made: they are charged
+		// to the guard now, before the plugin that would take it past the limit.
+		if heap.CheckWith(stop, b.pendingBytes()) || work.Err() != nil {
 			break
 		}
 		err := b.runPlugin(work, p, root, files, options, counts)
@@ -181,9 +184,11 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 			return nil, stats, err
 		}
 	}
+	// The guard is read while the symbols are made into nodes, too: that is the
+	// largest allocation after parsing.
+	b.placeSymbols(func() bool { return heap.Check(stop) })
 	// Taken now: a time limit that runs out while the graph is finished cost nothing.
 	cause := context.Cause(work)
-	b.placeSymbols()
 	b.relocate(options.Registry)
 	b.link()
 	stats.Parsed, stats.Cached, stats.ParsedFiles = int(counts.parsed.Load()), int(counts.cached.Load()), counts.files
@@ -228,7 +233,7 @@ func (b *builder) partial(scanned *scan.Result, cause error, options Options, un
 			p.Warnings = append(p.Warnings, fmt.Sprintf("git listed more than %d files (4 times --max-files): the rest of its listing was not read", scanned.Listed))
 		}
 	}
-	if p.Symbols > 0 {
+	if p.Symbols > 0 && b.symbolsCut {
 		p.Warnings = append(p.Warnings, fmt.Sprintf("%d symbols are on the map (--max-symbols %d), the largest files cut first: %d more were found", b.symbols, options.MaxSymbols, p.Symbols))
 	}
 	var stopped string
@@ -238,7 +243,8 @@ func (b *builder) partial(scanned *scan.Result, cause error, options Options, un
 		stopped = fmt.Sprintf("the analysis stopped at its time limit of %s (--max-time)", options.MaxTime)
 	case errors.Is(cause, guard.ErrMemory):
 		p.Stopped = "memory"
-		stopped = fmt.Sprintf("the analysis stopped when it had used half of the memory left under its %s limit (--max-memory)", guard.Bytes(options.MemoryLimit))
+		stopped = fmt.Sprintf("the analysis stopped when the heap had grown by its allowance of %s under the %s memory limit (--max-memory)",
+			guard.Bytes(int64(b.heapAllowance)), guard.Bytes(options.MemoryLimit))
 	}
 	if stopped != "" {
 		// Implements: REQ-LANG-036
@@ -249,6 +255,9 @@ func (b *builder) partial(scanned *scan.Result, cause error, options Options, un
 		}
 		if unparsed > 0 {
 			what = append(what, fmt.Sprintf("%d files were not parsed, so their imports and symbols are missing", unparsed))
+		}
+		if b.unplacedSymbols > 0 {
+			what = append(what, fmt.Sprintf("%d symbols found were not put on the map", b.unplacedSymbols))
 		}
 		if len(scanned.Limits) == 0 && p.Files+p.Directories > 0 {
 			what = append(what, left)
@@ -466,8 +475,15 @@ type builder struct {
 	// maxSymbols is Options.MaxSymbols; symbols counts the symbols on the graph and
 	// droppedSymbols those the budget kept off it. With a budget, symbols wait in
 	// pending until every plugin has run, since only the total says what to cut.
+	// pendingSymbols counts the symbols in pending, and unplacedSymbols those the
+	// memory guard kept from being placed although the budget had room for them.
 	maxSymbols, symbols, droppedSymbols int
-	pending                             []fileSymbols
+	pendingSymbols, unplacedSymbols     int
+	// heapAllowance is what the memory guard let the analysis add (Stats).
+	heapAllowance uint64
+	// symbolsCut says the symbol budget, rather than a stop, cut symbols.
+	symbolsCut bool
+	pending    []fileSymbols
 }
 
 // transitiveWorkers is how many packages are asked about at once. A lock file
@@ -618,7 +634,7 @@ func (b *builder) addSymbols(file string, symbols []lang.Symbol) {
 // order.
 //
 // Implements: REQ-LANG-035
-func (b *builder) placeSymbols() {
+func (b *builder) placeSymbols(over func() bool) {
 	total := 0
 	for _, p := range b.pending {
 		total += len(p.symbols)
@@ -626,21 +642,52 @@ func (b *builder) placeSymbols() {
 	keep := total // the most any file keeps
 	if total > b.maxSymbols {
 		keep = fairShare(b.pending, b.maxSymbols)
+		b.symbolsCut = true
 	}
 	spare := b.maxSymbols
 	for _, p := range b.pending {
 		spare -= min(len(p.symbols), keep)
 	}
+	sinceCheck := 0
+	stopped := false
 	for _, p := range b.pending {
 		n := min(len(p.symbols), keep)
 		if n < len(p.symbols) && spare > 0 {
 			n++
 			spare--
 		}
+		// Every few thousand nodes the memory guard is asked; once it says stop,
+		// what is left is not placed, and counted.
+		// Implements: REQ-LANG-037
+		if !stopped && sinceCheck >= placeCheckEvery {
+			sinceCheck, stopped = 0, over()
+		}
+		if stopped {
+			b.unplacedSymbols += n
+			b.droppedSymbols += len(p.symbols)
+			continue
+		}
 		b.addSymbols(p.file, p.symbols[:n])
+		sinceCheck += n
 		b.droppedSymbols += len(p.symbols) - n
 	}
-	b.pending = nil
+	b.pending, b.pendingSymbols = nil, 0
+}
+
+// placeCheckEvery is how many symbol nodes placeSymbols makes between two readings of
+// the memory guard.
+const placeCheckEvery = 4096
+
+// symbolNodeBytes is what one symbol costs the heap once it is a graph node, its
+// map entry and its share of the node list included. Measured at 340 bytes net of
+// the lang.Symbol it replaces, on symbols of 15-character names; rounded up for
+// longer names.
+const symbolNodeBytes = 400
+
+// pendingBytes is what the symbols held back will cost as nodes, as far as the
+// budget lets them on.
+func (b *builder) pendingBytes() uint64 {
+	return uint64(min(b.pendingSymbols, b.maxSymbols)) * symbolNodeBytes
 }
 
 // fairShare is the largest number of symbols every file may keep (fewer where it
@@ -669,6 +716,7 @@ func (b *builder) fileResult(file string, result *lang.FileResult, ecosystems ma
 	if b.maxSymbols > 0 {
 		if len(result.Symbols) > 0 {
 			b.pending = append(b.pending, fileSymbols{file, result.Symbols})
+			b.pendingSymbols += len(result.Symbols)
 		}
 	} else {
 		b.addSymbols(file, result.Symbols)

@@ -316,3 +316,74 @@ func TestBeyondTheBudgetsUnderAMemoryLimit(t *testing.T) {
 		t.Errorf("live heap %d over the limit %d", live, limit)
 	}
 }
+
+// What the max-min fair share leaves of the budget goes one symbol each to the cut
+// files, in order: three files of five symbols in a budget of ten keep 4, 3 and 3.
+//
+// Verifies: REQ-LANG-035
+func TestSymbolBudgetHandsOutWhatIsLeft(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, manyGoFiles(3, 5))
+	g, _, err := Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MaxSymbols: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{"p0/f0.go": 4, "p0/f1.go": 3, "p0/f2.go": 3}
+	if got := symbolsOf(g); !reflect.DeepEqual(got, want) {
+		t.Errorf("symbols by file %v, want %v", got, want)
+	}
+}
+
+// The symbols held back until every plugin has run are charged to the memory guard
+// before the next plugin, as the nodes they will become: a heap that is fine by
+// itself, with a plugin's symbols waiting, stops the analysis before the next.
+//
+// Verifies: REQ-LANG-037
+func TestPendingSymbolsAreChargedToTheGuard(t *testing.T) {
+	root := t.TempDir()
+	files := manyGoFiles(10, 10) // 100 symbols: 40 000 bytes as nodes
+	files["py/a.py"] = "def a(): pass\n"
+	writeProject(t, root, files)
+	live, every := heapLive, watchEvery
+	t.Cleanup(func() { heapLive, watchEvery = live, every })
+	watchEvery = time.Hour
+	heapLive = func() uint64 { return 100 } // never grows by itself
+	plugins := []lang.Plugin{golang.Plugin{}, python.Plugin{}}
+
+	// An allowance of 30 000 bytes: the Go plugin's 100 symbols are over it.
+	g, stats, err := Run(context.Background(), root, Options{Plugins: plugins, MemoryLimit: 60_100, MaxSymbols: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Partial == nil || g.Partial.Stopped != "memory" || stats.Parsed != 10 {
+		t.Fatalf("partial %+v, parsed %d: want stopped for memory after the Go plugin's 10 files", g.Partial, stats.Parsed)
+	}
+	// With room for them, the same run goes through.
+	if g, _, _ = Run(context.Background(), root, Options{Plugins: plugins, MemoryLimit: 200_100, MaxSymbols: 1000}); g.Partial != nil {
+		t.Errorf("stopped with room for the symbols: %+v", g.Partial)
+	}
+}
+
+// Placing the symbols reads the guard every few thousand nodes; once it says stop,
+// the rest are not placed, and are counted.
+//
+// Verifies: REQ-LANG-037
+func TestPlacingSymbolsStopsForMemory(t *testing.T) {
+	b := &builder{g: &graph.Graph{}, nodes: map[string]*graph.Node{}, maxSymbols: 1 << 20}
+	for i := range 4 {
+		var symbols []lang.Symbol
+		for j := range placeCheckEvery {
+			symbols = append(symbols, lang.Symbol{Name: fmt.Sprintf("F%d_%d", i, j), Kind: "function"})
+		}
+		b.pending = append(b.pending, fileSymbols{fmt.Sprintf("f%d.go", i), symbols})
+	}
+	asked := 0
+	b.placeSymbols(func() bool { asked++; return asked == 2 }) // fine after one file, not after two
+	if b.symbols != 2*placeCheckEvery || b.unplacedSymbols != 2*placeCheckEvery || b.droppedSymbols != 2*placeCheckEvery {
+		t.Errorf("placed %d, unplaced %d, dropped %d: want two files placed and two counted",
+			b.symbols, b.unplacedSymbols, b.droppedSymbols)
+	}
+	if b.symbolsCut {
+		t.Error("a stop counted as the symbol budget's cut")
+	}
+}

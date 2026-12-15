@@ -1,7 +1,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,25 +18,40 @@ import (
 	"github.com/sarumaj/depphunter-cli/web"
 )
 
-// partial is a graph missing files left out and files not read, stopped as said
-// ("" for not stopped).
-func partial(stopped string, left, unread int) *graph.Graph {
-	return &graph.Graph{Partial: &graph.PartialAnalysis{Warnings: []string{"w"}, Files: left, Unread: unread, Stopped: stopped}}
+// mapOf is a graph of the files paths, missing what is said: files left out,
+// directories not entered and files not read, stopped as said ("" for not stopped,
+// and nothing missing for a whole graph).
+func mapOf(paths []string, stopped string, left, directories, unread int) *graph.Graph {
+	g := &graph.Graph{}
+	for _, p := range paths {
+		g.Nodes = append(g.Nodes, &graph.Node{ID: graph.FileID(p), Kind: graph.KindFile, Path: p})
+	}
+	if stopped != "" || left+directories+unread > 0 {
+		g.Partial = &graph.PartialAnalysis{Warnings: []string{"w"}, Files: left, Directories: directories, Unread: unread, Stopped: stopped}
+	}
+	return g
 }
 
 // Verifies: REQ-LANG-036
 func TestNotBetter(t *testing.T) {
-	whole := &graph.Graph{}
+	ten := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	more := append(append([]string{}, ten...), "k", "l")
 	for _, c := range []struct {
 		name        string
 		shown, next *graph.Graph
 		keep        bool
 	}{
-		{"a whole map replaces anything", partial("time", 0, 50), whole, false},
-		{"a stop never replaces a whole map", whole, partial("memory", 0, 1), true},
-		{"a stop replaces a stopped map no better", partial("memory", 10, 20), partial("memory", 5, 25), false},
-		{"a stop does not replace a stopped map with a worse one", partial("memory", 10, 20), partial("time", 10, 21), true},
-		{"the budgets' own cut replaces anything", whole, partial("", 1000, 0), false},
+		{"a whole map replaces anything", mapOf(ten, "time", 0, 0, 5), mapOf(ten, "", 0, 0, 0), false},
+		{"a stop does not replace a whole map of the same files", mapOf(ten, "", 0, 0, 0), mapOf(ten, "memory", 0, 0, 1), true},
+		{"a stop replaces a stopped map it covers as much as", mapOf(ten, "memory", 0, 0, 5), mapOf(ten, "memory", 0, 0, 5), false},
+		{"a stop does not replace a stopped map it covers less than", mapOf(ten, "memory", 0, 0, 5), mapOf(ten, "time", 0, 0, 6), true},
+		// The project grew: more is missing in all, yet the share read is no worse - and
+		// a map without the new files is stale whatever it covers.
+		{"a stop replaces a map without the files added since", mapOf(ten, "memory", 0, 0, 5), mapOf(more, "memory", 0, 0, 9), false},
+		{"a stop replaces a whole map without the files added since", mapOf(ten, "", 0, 0, 0), mapOf(more, "memory", 0, 0, 9), false},
+		{"a stop replaces a map with files deleted since", mapOf(more, "memory", 0, 0, 2), mapOf(ten, "memory", 0, 0, 5), false},
+		{"a file missing from a stop that missed directories is no change", mapOf(more, "memory", 0, 0, 2), mapOf(ten, "memory", 0, 1, 5), true},
+		{"the budgets' own cut replaces anything", mapOf(ten, "", 0, 0, 0), mapOf(ten, "", 1000, 0, 0), false},
 	} {
 		if got := notBetter(c.shown, c.next) != ""; got != c.keep {
 			t.Errorf("%s: kept %v, want %v", c.name, got, c.keep)
@@ -121,5 +138,55 @@ func TestReanalysisKeepsTheMapAStopWouldWorsen(t *testing.T) {
 	}
 	if status := r.server.Status(); status != "" {
 		t.Errorf("status %q after the map was updated, want none", status)
+	}
+}
+
+// A re-analysis is given the first analysis's heap allowance, which the first
+// analysis keeps from its own stats.
+//
+// Verifies: REQ-LANG-037
+func TestReanalysisGetsTheFirstAllowance(t *testing.T) {
+	r := newReanalyzing(t)
+	r.a.run = func(ctx context.Context, root string, options analyze.Options) (*graph.Graph, analyze.Stats, error) {
+		g, stats, err := analyze.Run(ctx, root, options)
+		stats.HeapAllowance = 12345
+		return g, stats, err
+	}
+	if _, err := r.a.analyze(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.a.allowance != 12345 {
+		t.Fatalf("allowance %d after the first analysis, want its 12345", r.a.allowance)
+	}
+	var given uint64
+	r.a.run = func(ctx context.Context, root string, options analyze.Options) (*graph.Graph, analyze.Stats, error) {
+		given = options.HeapAllowance
+		return analyze.Run(ctx, root, options)
+	}
+	r.run()
+	if given != 12345 {
+		t.Errorf("re-analysis given %d, want the first analysis's 12345", given)
+	}
+}
+
+// The same reason to keep the map is logged - and so shown by the editor - once,
+// not on every save; a new one is logged again.
+//
+// Verifies: REQ-EXT-039
+func TestMapNotUpdatedIsLoggedOnce(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r := newReanalyzing(t)
+	r.a.run = func(ctx context.Context, root string, options analyze.Options) (*graph.Graph, analyze.Stats, error) {
+		g, stats, err := analyze.Run(ctx, root, options)
+		g.Partial = &graph.PartialAnalysis{Warnings: []string{"stopped"}, Stopped: "memory", Unread: 2}
+		return g, stats, err
+	}
+	r.run()
+	r.run()
+	r.run()
+	if n := strings.Count(out.String(), "warning: map not updated"); n != 1 {
+		t.Errorf("logged %d times, want once:\n%s", n, out.String())
 	}
 }

@@ -17,7 +17,8 @@ The extension **shall** collect the lines of the server's output that start a
 warning (`warning:`) before the server says where it is serving, and once the
 map is open **shall** show them in one warning notification naming the folder,
 with a button that opens the log. After that, the extension **shall** show a
-notification for each `warning: map not updated:` line, and for no other.
+notification for each `warning: map not updated:` line, and for no other; the
+server logs such a line only when its reason changes.
 
 ## Rationale
 

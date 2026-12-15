@@ -65,6 +65,8 @@ type app struct {
 	// allowance is what the memory guard let the first analysis add to the heap,
 	// which every re-analysis is given too.
 	allowance uint64
+	// status is what the map's banner says of the map shown (setStatus).
+	status string
 	// run is analyze.Run; tests stand in an analysis of their own.
 	run func(context.Context, string, analyze.Options) (*graph.Graph, analyze.Stats, error)
 }

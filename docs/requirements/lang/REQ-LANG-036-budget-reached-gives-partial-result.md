@@ -29,12 +29,13 @@ listed with, and the files not measured or not parsed **shall** be counted
 **shall not** remove from the extraction cache the entries of the files it did
 not reach; a run short only of symbols **shall** prune it as a whole run does.
 Under `--watch`, a re-analysis the time limit or the memory guard stopped
-**shall** replace the map shown only when it is missing no more of the project
-(files left out, directories not entered, files not read); otherwise the system
-**shall** keep the map, tell the browser why (REQ-MAP-067) and log it as
-`warning: map not updated:`, and **shall** watch the directories the
-re-analysis found. Cancellation of the run itself
-(Ctrl+C) **shall** remain an error.
+**shall** replace the map shown when the project's files changed since it, or
+when it has read at least as large a share of the files listed and left out;
+otherwise the system **shall** keep the map, tell the browser why (REQ-MAP-067)
+and log it as `warning: map not updated:` once for as long as the reason stays
+the same, and **shall** watch the directories the re-analysis found. A map
+**shall** never stay in place while the project's files change. Cancellation of
+the run itself (Ctrl+C) **shall** remain an error.
 
 ## Rationale
 
@@ -54,8 +55,10 @@ honest about where the missing files are.
    counts the ones not measured.
 4. Under `--watch`, a stopped re-analysis does not replace a whole map, and
    the server's status says the map was not updated; a whole one replaces it
-   and clears the status. A stopped one replaces a stopped map it is no worse
-   than, and not one it is worse than.
+   and clears the status. A stopped one replaces a stopped map it read at
+   least as large a share of, and one without files added or deleted since,
+   whatever the counts; it does not replace one of the same files it read less
+   of. The reason is logged once over three such saves.
 5. After a run cut short by the file budget that parsed a change, a whole run
    finds every file in the cache; after a run short only of symbols, an entry
    it did not use is gone.

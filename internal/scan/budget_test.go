@@ -486,3 +486,30 @@ func TestGitCutsOnlyTheUntrackedListing(t *testing.T) {
 		t.Errorf("files %v, limits %v: want z.go first by depth and no listing cut", got, r.Limits)
 	}
 }
+
+// git is told to leave the home directory's list out itself, as pathspecs, so that it
+// does not list millions of cached files only for them to be thrown away here.
+//
+// Verifies: REQ-LANG-034
+func TestGitIsToldWhatTheHomeDirectoryKeeps(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{"a.go": "package a\n"})
+	real := listGit
+	t.Cleanup(func() { listGit = real })
+	var asked [][]string
+	listGit = func(ctx context.Context, root string, arguments []string, each func(string) bool) error {
+		asked = append(asked, arguments)
+		return nil
+	}
+	if _, err := Run(context.Background(), root, Options{Home: root}); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 2 {
+		t.Fatalf("git asked %d times, want the index and the untracked files", len(asked))
+	}
+	for _, arguments := range asked {
+		if !slices.Contains(arguments, ":(exclude,literal).npm") || !slices.Contains(arguments, ":(exclude,literal)go/pkg") {
+			t.Errorf("git asked %v, without the home directory's list", arguments)
+		}
+	}
+}
