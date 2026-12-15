@@ -103,9 +103,14 @@ type Stats struct {
 	// Skipped is what the scan passed over by rule (internal/scan).
 	Skipped scan.Skipped
 	// HeapAllowance is what the memory guard allowed this analysis to add to the
-	// live heap; 0 without a memory limit.
+	// live heap; 0 without a memory limit. NoRoom says what was live when it started
+	// already left it none (guard.Heap.NoRoom).
 	HeapAllowance uint64
-	ParsedFiles   []string // paths whose contents were (re-)parsed
+	NoRoom        bool
+	// ReadFiles are the files whose imports and symbols are on the graph: parsed,
+	// or taken from the cache.
+	ReadFiles   []string
+	ParsedFiles []string // paths whose contents were (re-)parsed
 	// Resolution is Options.Trace, filled in, for callers that would rather not keep
 	// hold of what they passed.
 	Resolution *trace.Report
@@ -136,7 +141,7 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 		defer timer.Stop()
 	}
 	heap := guard.NewHeap(options.MemoryLimit, options.HeapAllowance, heapLive)
-	stats.HeapAllowance = heap.Allowance()
+	stats.HeapAllowance, stats.NoRoom = heap.Allowance(), heap.NoRoom()
 	go heap.Watch(work, stop, watchEvery)
 
 	scanned, err := scan.Run(work, root, options.Scan)
@@ -192,6 +197,8 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 	b.relocate(options.Registry)
 	b.link()
 	stats.Parsed, stats.Cached, stats.ParsedFiles = int(counts.parsed.Load()), int(counts.cached.Load()), counts.files
+	stats.ReadFiles = append(append([]string(nil), counts.files...), counts.cachedFiles...)
+	b.heapCause = heap.Cause()
 	b.partial(scanned, cause, options, max(0, claimed-stats.Parsed-stats.Cached))
 	options.Trace.Summarize(b.g)
 	options.Trace.Finish()
@@ -233,8 +240,9 @@ func (b *builder) partial(scanned *scan.Result, cause error, options Options, un
 			p.Warnings = append(p.Warnings, fmt.Sprintf("git listed more than %d files (4 times --max-files): the rest of its listing was not read", scanned.Listed))
 		}
 	}
-	if p.Symbols > 0 && b.symbolsCut {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("%d symbols are on the map (--max-symbols %d), the largest files cut first: %d more were found", b.symbols, options.MaxSymbols, p.Symbols))
+	if b.budgetDropped > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("%d symbols are on the map (--max-symbols %d), the largest files cut first: %d more were found",
+			b.symbols, options.MaxSymbols, b.budgetDropped))
 	}
 	var stopped string
 	switch {
@@ -243,8 +251,16 @@ func (b *builder) partial(scanned *scan.Result, cause error, options Options, un
 		stopped = fmt.Sprintf("the analysis stopped at its time limit of %s (--max-time)", options.MaxTime)
 	case errors.Is(cause, guard.ErrMemory):
 		p.Stopped = "memory"
-		stopped = fmt.Sprintf("the analysis stopped when the heap had grown by its allowance of %s under the %s memory limit (--max-memory)",
-			guard.Bytes(int64(b.heapAllowance)), guard.Bytes(options.MemoryLimit))
+		limit := guard.Bytes(options.MemoryLimit)
+		switch b.heapCause {
+		case guard.CauseCeiling:
+			stopped = fmt.Sprintf("the analysis stopped when the heap reached %d%% of the %s memory limit (--max-memory)", int(guard.HeapCeiling*100), limit)
+		case guard.CausePending:
+			stopped = fmt.Sprintf("the analysis stopped because the symbols still to be put on the map would have taken the heap past what it may use under the %s memory limit (--max-memory)", limit)
+		default:
+			stopped = fmt.Sprintf("the analysis stopped when the heap had grown by its allowance of %s under the %s memory limit (--max-memory)",
+				guard.Bytes(int64(b.heapAllowance)), limit)
+		}
 	}
 	if stopped != "" {
 		// Implements: REQ-LANG-036
@@ -323,6 +339,7 @@ type counts struct {
 	parsed, cached atomic.Int64
 	mu             sync.Mutex
 	files          []string
+	cachedFiles    []string // what was taken from the cache
 }
 
 // cachedExtractor extracts with p, or takes the extraction from the cache when the
@@ -334,6 +351,9 @@ func cachedExtractor(p lang.Plugin, c *cache.Cache, n *counts) lang.Extractor {
 		key := cache.Key(p.Name(), p.Version(), lang.ClassOf(p, f), source)
 		if extraction, ok := c.Get(key); ok {
 			n.cached.Add(1)
+			n.mu.Lock()
+			n.cachedFiles = append(n.cachedFiles, f.Path)
+			n.mu.Unlock()
 			return extraction, nil
 		}
 		n.parsed.Add(1)
@@ -479,6 +499,12 @@ type builder struct {
 	// memory guard kept from being placed although the budget had room for them.
 	maxSymbols, symbols, droppedSymbols int
 	pendingSymbols, unplacedSymbols     int
+	// pendingCost is what the pending symbols will cost as nodes (symbolNodeBytes),
+	// and budgetDropped the symbols the budget, not a stop, kept off the graph.
+	pendingCost   uint64
+	budgetDropped int
+	// heapCause is why the memory guard stopped the analysis (guard.Heap.Cause).
+	heapCause string
 	// heapAllowance is what the memory guard let the analysis add (Stats).
 	heapAllowance uint64
 	// symbolsCut says the symbol budget, rather than a stop, cut symbols.
@@ -662,32 +688,37 @@ func (b *builder) placeSymbols(over func() bool) {
 		if !stopped && sinceCheck >= placeCheckEvery {
 			sinceCheck, stopped = 0, over()
 		}
+		b.budgetDropped += len(p.symbols) - n
+		b.droppedSymbols += len(p.symbols) - n
 		if stopped {
 			b.unplacedSymbols += n
-			b.droppedSymbols += len(p.symbols)
+			b.droppedSymbols += n
 			continue
 		}
 		b.addSymbols(p.file, p.symbols[:n])
 		sinceCheck += n
-		b.droppedSymbols += len(p.symbols) - n
 	}
-	b.pending, b.pendingSymbols = nil, 0
+	b.pending, b.pendingSymbols, b.pendingCost = nil, 0, 0
 }
 
 // placeCheckEvery is how many symbol nodes placeSymbols makes between two readings of
 // the memory guard.
 const placeCheckEvery = 4096
 
-// symbolNodeBytes is what one symbol costs the heap once it is a graph node, its
-// map entry and its share of the node list included. Measured at 340 bytes net of
-// the lang.Symbol it replaces, on symbols of 15-character names; rounded up for
-// longer names.
-const symbolNodeBytes = 400
+// symbolNodeBytes is what one symbol costs the heap as a graph node, its map entry,
+// its share of the node list and the lang.Symbol still live beside it while it is
+// placed, before its ID: the ID repeats the file's path, which is charged on top.
+// Measured with placeSymbols at 339, 396 and 467 bytes net for paths of 30, 80 and
+// 150 bytes - about 305 plus the path - and the lang.Symbol's 56 bytes added.
+const symbolNodeBytes = 360
 
 // pendingBytes is what the symbols held back will cost as nodes, as far as the
-// budget lets them on.
+// budget lets them on: their cost scaled down to the budget's share of them.
 func (b *builder) pendingBytes() uint64 {
-	return uint64(min(b.pendingSymbols, b.maxSymbols)) * symbolNodeBytes
+	if b.pendingSymbols <= b.maxSymbols {
+		return b.pendingCost
+	}
+	return uint64(float64(b.pendingCost) * float64(b.maxSymbols) / float64(b.pendingSymbols))
 }
 
 // fairShare is the largest number of symbols every file may keep (fewer where it
@@ -717,6 +748,7 @@ func (b *builder) fileResult(file string, result *lang.FileResult, ecosystems ma
 		if len(result.Symbols) > 0 {
 			b.pending = append(b.pending, fileSymbols{file, result.Symbols})
 			b.pendingSymbols += len(result.Symbols)
+			b.pendingCost += uint64(len(result.Symbols) * (symbolNodeBytes + len(file)))
 		}
 	} else {
 		b.addSymbols(file, result.Symbols)

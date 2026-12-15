@@ -387,3 +387,52 @@ func TestPlacingSymbolsStopsForMemory(t *testing.T) {
 		t.Error("a stop counted as the symbol budget's cut")
 	}
 }
+
+// Run hands the memory guard to placeSymbols: a single plugin, so no check between
+// plugins can stop it, and a heap that is only over the threshold once the symbols
+// are being placed.
+//
+// Verifies: REQ-LANG-037
+func TestRunGuardsThePlacingOfSymbols(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, manyGoFiles(60, 100)) // 6 000 symbols, over placeCheckEvery
+	live, every := heapLive, watchEvery
+	t.Cleanup(func() { heapLive, watchEvery = live, every })
+	watchEvery = time.Hour
+	var reads atomic.Int64
+	heapLive = func() uint64 {
+		if reads.Add(1) <= 2 { // the baseline, and the check before the only plugin
+			return 100
+		}
+		return 1 << 40
+	}
+	g, _, err := Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MemoryLimit: 1 << 30, MaxSymbols: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Partial == nil || g.Partial.Stopped != "memory" || !warned(g, "were not put on the map") {
+		t.Fatalf("partial %+v, want a memory stop while placing", g.Partial)
+	}
+	if n := count(g, graph.KindSymbol); n == 0 || n >= 6000 {
+		t.Errorf("%d symbols placed, want some and not all", n)
+	}
+	if warned(g, "--max-symbols") {
+		t.Error("the memory stop was reported as the symbol budget's cut")
+	}
+}
+
+// What the held-back symbols are charged is their cost as nodes, the path in every
+// ID included, scaled down to the budget's share of them.
+//
+// Verifies: REQ-LANG-037
+func TestPendingBytes(t *testing.T) {
+	b := &builder{maxSymbols: 1000}
+	b.fileResult("a/b.go", &lang.FileResult{Symbols: make([]lang.Symbol, 10)}, nil)
+	if want := uint64(10 * (symbolNodeBytes + len("a/b.go"))); b.pendingBytes() != want {
+		t.Errorf("pending %d bytes, want %d", b.pendingBytes(), want)
+	}
+	b.maxSymbols = 5
+	if want := uint64(5 * (symbolNodeBytes + len("a/b.go"))); b.pendingBytes() != want {
+		t.Errorf("pending %d bytes over a budget of 5, want %d", b.pendingBytes(), want)
+	}
+}

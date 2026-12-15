@@ -52,8 +52,11 @@ func TestNotBetter(t *testing.T) {
 		{"a stop replaces a map with files deleted since", mapOf(more, "memory", 0, 0, 2), mapOf(ten, "memory", 0, 0, 5), false},
 		{"a file missing from a stop that missed directories is no change", mapOf(more, "memory", 0, 0, 2), mapOf(ten, "memory", 0, 1, 5), true},
 		{"the budgets' own cut replaces anything", mapOf(ten, "", 0, 0, 0), mapOf(ten, "", 1000, 0, 0), false},
+		// The files a budget left out count against what was read: 10 of 20 on the
+		// map shown, 6 of 10 on the next.
+		{"a stop replaces a map that read a smaller share once left-out files count", mapOf(ten, "memory", 10, 0, 0), mapOf(ten, "memory", 0, 0, 4), false},
 	} {
-		if got := notBetter(c.shown, c.next) != ""; got != c.keep {
+		if got := notBetter(c.shown, c.next, nil, false) != ""; got != c.keep {
 			t.Errorf("%s: kept %v, want %v", c.name, got, c.keep)
 		}
 	}
@@ -188,5 +191,26 @@ func TestMapNotUpdatedIsLoggedOnce(t *testing.T) {
 	r.run()
 	if n := strings.Count(out.String(), "warning: map not updated"); n != 1 {
 		t.Errorf("logged %d times, want once:\n%s", n, out.String())
+	}
+}
+
+// An edit to a file the stopped re-analysis read replaces the map, though it read less
+// of the rest: the edit is what the reader is waiting for. One it did not read does
+// not; and with no room at all beside the map shown, the reason says so.
+//
+// Verifies: REQ-LANG-036
+func TestNotBetterTakesTheEditsItRead(t *testing.T) {
+	ten := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	shown, next := mapOf(ten, "memory", 0, 0, 2), mapOf(ten, "memory", 0, 0, 6)
+	next.Nodes[0].Bytes = 99 // a edited
+	if reason := notBetter(shown, next, map[string]bool{"a": true}, false); reason != "" {
+		t.Errorf("an edit read was kept off the map: %s", reason)
+	}
+	if reason := notBetter(shown, next, map[string]bool{"b": true}, false); reason == "" {
+		t.Error("an edit not read replaced a map that covered more")
+	}
+	same := mapOf(ten, "memory", 0, 0, 6)
+	if reason := notBetter(shown, same, map[string]bool{"a": true}, true); !strings.Contains(reason, "leaves no room") {
+		t.Errorf("reason %q, want no room", reason)
 	}
 }

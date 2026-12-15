@@ -138,10 +138,11 @@ type lazyData struct {
 
 // snapshot is one immutable analysis result with its encodings.
 type snapshot struct {
-	g             *graph.Graph
-	version       int
-	json, gzipped []byte
-	fingerprint   [32]byte
+	g       *graph.Graph
+	version int
+	// gzipped is the graph document; it is not kept plain (newSnapshot).
+	gzipped     []byte
+	fingerprint [32]byte
 	// etag is the fingerprint as an HTTP entity tag, quoted and ready to compare.
 	etag  string
 	files map[string]int // path -> lines, also the allow-list for /api/file
@@ -172,58 +173,36 @@ func New(settings config.Config, g *graph.Graph, assets fs.FS) (*Server, error) 
 	return s, nil
 }
 
-// docHead is everything the served graph document says about itself, which is
-// everything in graph.Graph but its two big lists. Those are encoded on their own and
-// the document is built around them (see newSnapshot), so this has to keep saying
-// what graph.Graph says: a field added there and forgotten here would simply stop
-// being served. TestServedGraphMatchesTheDocument holds it to that.
-type docHead struct {
-	Root        string    `json:"root"`
-	GeneratedAt time.Time `json:"generatedAt"`
-}
-
-// Implements: REQ-SRV-013
+// Implements: REQ-SRV-013, REQ-LANG-037
 func newSnapshot(g *graph.Graph, version int) (*snapshot, error) {
 	created := &snapshot{g: g, version: version, files: make(map[string]int, len(g.Nodes))}
 	for n := range g.Of(graph.KindFile) {
 		created.files[n.Path] = n.LOC
 	}
-	nodes, err := json.Marshal(g.Nodes)
-	if err != nil {
-		return nil, err
-	}
-	edges, err := json.Marshal(g.Edges)
-	if err != nil {
-		return nil, err
-	}
+	// The document is streamed into gzip a node at a time and fingerprinted on the
+	// way, rather than built whole and then compressed: on a large tree the plain
+	// document is as big as the graph, and making it - twice over during a --watch
+	// update, beside the one being replaced - is what had the process killed after
+	// an analysis the memory guard stopped near its limit. The few clients that do
+	// not take gzip are served it decompressed as it goes (encoded.serve).
+	//
 	// What the map is of, and not when it was made: a re-analysis that produced the
 	// same graph has to fingerprint the same, and generatedAt never would.
-	sum := sha256.New()
-	sum.Write(nodes)
-	sum.Write(edges)
-	sum.Sum(created.fingerprint[:0])
-	created.etag = `"` + hex.EncodeToString(created.fingerprint[:16]) + `"`
-
-	// The nodes and the edges are written straight into the buffer and fingerprinted
-	// from it. Encoding them a second time to fingerprint - or handing them back to
-	// the encoder as raw messages, which revalidates and copies every byte - is most
-	// of what a --watch update costs on a hundred-thousand-node repository.
-	head, err := json.Marshal(docHead{g.Root, g.GeneratedAt})
+	var compressed bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&compressed, gzip.DefaultCompression)
 	if err != nil {
 		return nil, err
 	}
-	var doc bytes.Buffer
-	doc.Grow(len(head) + len(nodes) + len(edges) + 32)
-	doc.Write(head[:len(head)-1]) // everything but the closing brace
-	doc.WriteString(`,"nodes":`)
-	doc.Write(nodes)
-	doc.WriteString(`,"edges":`)
-	doc.Write(edges)
-	doc.WriteByte('}')
-	created.json = doc.Bytes()
-	if created.gzipped, err = compress(created.json, gzip.DefaultCompression); err != nil {
+	sum := sha256.New()
+	if err := graph.EncodeJSON(zw, g, sum); err != nil {
 		return nil, err
 	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	sum.Sum(created.fingerprint[:0])
+	created.etag = `"` + hex.EncodeToString(created.fingerprint[:16]) + `"`
+	created.gzipped = compressed.Bytes()
 	return created, nil
 }
 
@@ -585,7 +564,7 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	// fingerprint is of the nodes and the edges, not of when they were read, so a
 	// re-analysis that found the same project answers 304 - which is what a client
 	// reconnecting to a server that restarted under it is asking about.
-	body := encoded{plain: snapshot.json, gzipped: snapshot.gzipped, etag: snapshot.etag, contentType: "application/json"}
+	body := encoded{gzipped: snapshot.gzipped, etag: snapshot.etag, contentType: "application/json"}
 	body.serve(w, r)
 }
 

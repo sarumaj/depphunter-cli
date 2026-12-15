@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"runtime/metrics"
+	"sync"
 	"time"
 )
 
@@ -28,10 +29,25 @@ var collect = runtime.GC
 // Heap watches the live heap of an analysis against its memory limit. A nil *Heap
 // watches nothing, which is what a run without a limit gets.
 type Heap struct {
-	threshold uint64
-	allowance uint64
-	read      func() uint64
+	threshold, allowance, baseline uint64
+	// ceiling says the threshold is HeapCeiling of the limit, lower than the
+	// baseline and the allowance would make it.
+	ceiling bool
+	read    func() uint64
+	mu      sync.Mutex
+	cause   string
 }
+
+// The reasons the guard stops an analysis for (Heap.Cause).
+const (
+	// CauseAllowance: the heap grew by the analysis's allowance.
+	CauseAllowance = "allowance"
+	// CauseCeiling: the heap reached HeapCeiling of the limit first.
+	CauseCeiling = "ceiling"
+	// CausePending: the heap had room, but not for what the analysis was still
+	// committed to allocating (CheckWith's extra).
+	CausePending = "pending"
+)
 
 // NewHeap watches the live heap against limit, reading it with read (LiveHeap where
 // nil): what is live now is the baseline, and the analysis may add allowance to it -
@@ -58,8 +74,27 @@ func NewHeap(limit int64, allowance uint64, read func() uint64) *Heap {
 			allowance = uint64(float64(uint64(limit)-baseline) * HeapShare)
 		}
 	}
-	threshold := min(baseline+allowance, uint64(float64(limit)*HeapCeiling))
-	return &Heap{threshold: threshold, allowance: allowance, read: read}
+	ceiling := uint64(float64(limit) * HeapCeiling)
+	return &Heap{
+		threshold: min(baseline+allowance, ceiling), allowance: allowance, baseline: baseline,
+		ceiling: baseline+allowance > ceiling, read: read,
+	}
+}
+
+// NoRoom reports whether what was live when the analysis started is already at its
+// threshold: a --watch re-analysis beside a map that size stops at once, whatever it
+// is given.
+func (h *Heap) NoRoom() bool { return h != nil && h.baseline >= h.threshold }
+
+// Cause is why the guard stopped the analysis (CauseAllowance, CauseCeiling,
+// CausePending), "" when it did not.
+func (h *Heap) Cause() string {
+	if h == nil {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cause
 }
 
 // Allowance is how much the analysis may add to the live heap; 0 for a nil Heap.
@@ -78,9 +113,25 @@ func (h *Heap) Check(stop context.CancelCauseFunc) bool { return h.CheckWith(sto
 // not yet - the graph nodes of the symbols it holds back until every plugin has run -
 // counted as though they were live.
 func (h *Heap) CheckWith(stop context.CancelCauseFunc, extra uint64) bool {
-	if h == nil || h.read()+extra <= h.threshold {
+	if h == nil {
 		return false
 	}
+	live := h.read()
+	if live+extra <= h.threshold {
+		return false
+	}
+	cause := CauseAllowance
+	switch {
+	case live <= h.threshold:
+		cause = CausePending
+	case h.ceiling:
+		cause = CauseCeiling
+	}
+	h.mu.Lock()
+	if h.cause == "" {
+		h.cause = cause
+	}
+	h.mu.Unlock()
 	stop(ErrMemory)
 	return true
 }
