@@ -358,6 +358,10 @@ func TestPendingSymbolsAreChargedToTheGuard(t *testing.T) {
 	if g.Partial == nil || g.Partial.Stopped != "memory" || stats.Parsed != 10 {
 		t.Fatalf("partial %+v, parsed %d: want stopped for memory after the Go plugin's 10 files", g.Partial, stats.Parsed)
 	}
+	// And the warning says so: not the allowance, which the heap never reached.
+	if !warned(g, "symbols still to be put on the map") {
+		t.Errorf("warnings %v, want the pending symbols named", g.Partial.Warnings)
+	}
 	// With room for them, the same run goes through.
 	if g, _, _ = Run(context.Background(), root, Options{Plugins: plugins, MemoryLimit: 200_100, MaxSymbols: 1000}); g.Partial != nil {
 		t.Errorf("stopped with room for the symbols: %+v", g.Partial)
@@ -385,5 +389,98 @@ func TestPlacingSymbolsStopsForMemory(t *testing.T) {
 	}
 	if b.symbolsCut {
 		t.Error("a stop counted as the symbol budget's cut")
+	}
+}
+
+// Run hands the memory guard to placeSymbols: a single plugin, so no check between
+// plugins can stop it, and a heap that is only over the threshold once the symbols
+// are being placed.
+//
+// Verifies: REQ-LANG-037
+func TestRunGuardsThePlacingOfSymbols(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, manyGoFiles(60, 100)) // 6 000 symbols, over placeCheckEvery
+	live, every := heapLive, watchEvery
+	t.Cleanup(func() { heapLive, watchEvery = live, every })
+	watchEvery = time.Hour
+	var reads atomic.Int64
+	heapLive = func() uint64 {
+		if reads.Add(1) <= 2 { // the baseline, and the check before the only plugin
+			return 100
+		}
+		return 1 << 40
+	}
+	g, _, err := Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MemoryLimit: 1 << 30, MaxSymbols: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Partial == nil || g.Partial.Stopped != "memory" || !warned(g, "were not put on the map") {
+		t.Fatalf("partial %+v, want a memory stop while placing", g.Partial)
+	}
+	if n := count(g, graph.KindSymbol); n == 0 || n >= 6000 {
+		t.Errorf("%d symbols placed, want some and not all", n)
+	}
+	if warned(g, "--max-symbols") {
+		t.Error("the memory stop was reported as the symbol budget's cut")
+	}
+}
+
+// What the held-back symbols are charged is their cost as nodes, the path in every
+// ID included, scaled down to the budget's share of them.
+//
+// Verifies: REQ-LANG-037
+func TestPendingBytes(t *testing.T) {
+	b := &builder{maxSymbols: 1000}
+	b.fileResult("a/b.go", &lang.FileResult{Symbols: make([]lang.Symbol, 10)}, nil)
+	if want := uint64(10 * (symbolNodeBytes + len("a/b.go"))); b.pendingBytes() != want {
+		t.Errorf("pending %d bytes, want %d", b.pendingBytes(), want)
+	}
+	b.maxSymbols = 5
+	if want := uint64(5 * (symbolNodeBytes + len("a/b.go"))); b.pendingBytes() != want {
+		t.Errorf("pending %d bytes over a budget of 5, want %d", b.pendingBytes(), want)
+	}
+}
+
+// The memory warning names what stopped the analysis, as the guard tells it.
+//
+// Verifies: REQ-LANG-037
+func TestMemoryStopNamesItsCause(t *testing.T) {
+	for cause, want := range map[string]string{
+		guard.CauseAllowance: "had grown by its allowance of 300 bytes",
+		guard.CauseCeiling:   "reached 90% of the",
+		guard.CausePending:   "symbols still to be put on the map",
+	} {
+		root := t.TempDir()
+		b := newBuilder(root, nil, Options{})
+		b.heapAllowance, b.heapCause = 300, cause
+		b.partial(&scan.Result{}, guard.ErrMemory, Options{MemoryLimit: 1000}, 1)
+		if !warned(b.g, want) {
+			t.Errorf("%s: warnings %v, want one saying %q", cause, b.g.Partial.Warnings, want)
+		}
+	}
+}
+
+// Run records why the guard stopped it, which is what the warning names.
+//
+// Verifies: REQ-LANG-037
+func TestRunRecordsTheGuardsCause(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, manyGoFiles(20, 1))
+	live, every := heapLive, watchEvery
+	t.Cleanup(func() { heapLive, watchEvery = live, every })
+	watchEvery = time.Hour
+	var reads atomic.Int64
+	heapLive = func() uint64 {
+		if reads.Add(1) == 1 {
+			return 100
+		}
+		return 600
+	}
+	g, _, err := Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, MemoryLimit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !warned(g, "had grown by its allowance") {
+		t.Errorf("warnings %v, want the allowance named", g.Partial.Warnings)
 	}
 }

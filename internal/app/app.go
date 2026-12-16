@@ -60,8 +60,10 @@ type app struct {
 	private        *scope.Private
 	// memory is the soft memory limit the run keeps to, and where it came from.
 	memory guard.Memory
-	// shown is the graph the served map shows, which --watch replaces.
-	shown *graph.Graph
+	// shown is the graph the served map shows, which --watch replaces, and
+	// shownStamps its files' sizes and modification times (analyze.Stats.Stamps).
+	shown       *graph.Graph
+	shownStamps map[string]analyze.Stamp
 	// allowance is what the memory guard let the first analysis add to the heap,
 	// which every re-analysis is given too.
 	allowance uint64
@@ -93,6 +95,12 @@ func Run(ctx context.Context, settings config.Config) error {
 // options that depend on nothing but the settings.
 func newApp(settings config.Config) *app {
 	a := &app{settings: settings, run: analyze.Run}
+	// The memory limit first: decoding a large cache is the first big allocation of
+	// the run, and the runtime should know the limit by then. What the cache holds is
+	// then in the analysis's baseline (guard.NewHeap).
+	// Implements: REQ-LANG-037
+	memory := guard.MemoryLimit(settings.MaxMemory, guard.System())
+	memory.Apply()
 	if settings.Cache {
 		if d, err := os.UserCacheDir(); err == nil {
 			a.cacheDirectory = filepath.Join(d, "depphunter")
@@ -100,9 +108,6 @@ func newApp(settings config.Config) *app {
 		}
 	}
 	home, _ := os.UserHomeDir()
-	// Implements: REQ-LANG-037
-	memory := guard.MemoryLimit(settings.MaxMemory, guard.System())
-	memory.Apply()
 	a.options = analyze.Options{
 		Scan: scan.Options{
 			Exclude: settings.Exclude, MaxFileSize: settings.MaxFileSize, Home: home,
@@ -186,7 +191,7 @@ func (a *app) analyze(ctx context.Context) (*graph.Graph, error) {
 	}
 	log.Printf("analyzed %s: %d files (%d parsed, %d cached), %d nodes, %d edges in %s",
 		a.settings.Root, stats.Files, stats.Parsed, stats.Cached, len(g.Nodes), len(g.Edges), time.Since(start).Round(time.Millisecond))
-	a.allowance = stats.HeapAllowance
+	a.allowance, a.shownStamps = stats.HeapAllowance, stats.Stamps
 	a.warnPartial(g, stats, true)
 	explain(a.settings, stats.Resolution)
 	if err := a.cache.Save(); err != nil {

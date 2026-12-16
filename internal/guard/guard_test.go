@@ -227,3 +227,41 @@ func TestBytes(t *testing.T) {
 		}
 	}
 }
+
+// Which limit stopped the analysis: the allowance, the ceiling, or what it was still
+// committed to - and the first reason found is the one kept. And a baseline already
+// at the threshold leaves no room.
+//
+// Verifies: REQ-LANG-037
+func TestHeapCause(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		baseline, live   uint64
+		allowance, extra uint64
+		want             string
+		noRoom           bool
+	}{
+		{"over the allowance", 100, 551, 0, 0, CauseAllowance, false},
+		{"over the ceiling first", 800, 901, 500, 0, CauseCeiling, false},
+		{"the heap fits, the pending does not", 100, 400, 0, 200, CausePending, false},
+		{"no room from the start", 950, 951, 500, 0, CauseCeiling, true},
+	} {
+		live := c.baseline
+		h := NewHeap(1000, c.allowance, func() uint64 { return live })
+		if h.NoRoom() != c.noRoom {
+			t.Errorf("%s: no room %v, want %v", c.name, h.NoRoom(), c.noRoom)
+		}
+		_, stop := context.WithCancelCause(context.Background())
+		live = c.live
+		if !h.CheckWith(stop, c.extra) || h.Cause() != c.want {
+			t.Errorf("%s: cause %q, want %q", c.name, h.Cause(), c.want)
+		}
+		// A later check for another reason does not change the cause told.
+		live = 1 << 40
+		h.CheckWith(stop, 0)
+		if h.Cause() != c.want {
+			t.Errorf("%s: cause changed to %q", c.name, h.Cause())
+		}
+		stop(nil)
+	}
+}

@@ -27,8 +27,12 @@ reached 90 % of the limit, whichever comes first, **shall** stop the analysis
 and return what it
 has as a partial result (REQ-LANG-036), with a warning naming the limit and
 where it came from. The symbols held back until every plugin has run **shall**
-be counted as the graph nodes they will become (400 bytes each) when the guard
-is read between plugins, and the guard **shall** be read while they are placed.
+be counted as the graph nodes they will become (360 bytes each plus the file's
+path) when the guard is read between plugins, and the guard **shall** be read
+while they are placed. The warning **shall** say whether the allowance, the
+ceiling or the symbols still to be placed stopped the analysis. The JSON export
+and the served map **shall** be encoded as a stream, never built whole in
+memory, and the served map **shall** be kept gzipped only.
 Parallel work **shall** stay bounded: no stage runs more
 workers than there are CPUs (or a fixed number for network requests), and a
 directory is read in batches.
@@ -64,7 +68,11 @@ every re-analysis would get less room than the first and stop on a worse cut.
    the next plugin under an allowance of 30 000 bytes; placing symbols stops
    when the guard says so, and counts what it did not place.
 7. On a 100 000-file tree of 1.37 million symbols under a 900 MB cgroup, the
-   analysis stops for memory and the JSON export is written.
+   analysis stops for memory and the JSON export is written; so it is with
+   `GOMEMLIMIT=860MiB` on a 100 000-file Go tree of 1.4 million symbols.
+8. The streamed export and the served map are byte for byte what
+   `json.Marshal` makes of the graph; a client that does not take gzip is
+   served it decompressed.
 
 ## Notes
 

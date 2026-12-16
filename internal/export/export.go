@@ -4,7 +4,6 @@ package export
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -28,7 +27,15 @@ type Format struct {
 // formats is what Write produces, in the order they are offered; "html" (the static
 // page) is written by package web.
 var formats = []Format{
-	{"json", "application/json", ".json", func(w io.Writer, g *graph.Graph) error { return json.NewEncoder(w).Encode(g) }},
+	// Streamed a node at a time (graph.EncodeJSON), not built whole in memory.
+	// Implements: REQ-LANG-037
+	{"json", "application/json", ".json", func(w io.Writer, g *graph.Graph) error {
+		if err := graph.EncodeJSON(w, g, nil); err != nil {
+			return err
+		}
+		_, err := io.WriteString(w, "\n")
+		return err
+	}},
 	{"graphml", "application/graphml+xml", ".graphml", writeGraphML},
 	{"dot", "text/vnd.graphviz", ".dot", writeDOT},
 }

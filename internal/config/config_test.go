@@ -240,6 +240,9 @@ func TestEveryFlagIsBound(t *testing.T) {
 		if _, ok := negatedFlags[f.Name]; ok {
 			return
 		}
+		if _, ok := int64Flags[f.Name]; ok {
+			return
+		}
 		t.Errorf("--%s is registered but bound to no setting", f.Name)
 	})
 }
@@ -837,5 +840,33 @@ func TestBudgetSettings(t *testing.T) {
 		if _, err := load(t, append(arguments, root), nil, ""); err == nil {
 			t.Errorf("%v accepted", arguments)
 		}
+	}
+}
+
+// The int64 flags keep values beyond 32 bits on every architecture, beat the
+// environment and the files as other flags do, and leave them be when not given.
+// CI runs this under GOARCH=386 too, where viper's own flag binding wraps them.
+//
+// Verifies: REQ-CFG-005, REQ-DIST-015
+func TestInt64FlagsBeyond32Bits(t *testing.T) {
+	root, user := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(user, "config.yaml"), "max_file_size: 4294967296\nmax_bytes: 4294967296\nmax_memory: 4294967296\n")
+	environment := map[string]string{"DEPPHUNTER_MAX_BYTES": "8589934592", "DEPPHUNTER_MAX_MEMORY": "8589934592"}
+
+	config, err := load(t, []string{root}, environment, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.MaxFileSize != 4<<30 || config.MaxBytes != 8<<30 || config.MaxMemory != 8<<30 {
+		t.Errorf("no flags: %+v", config)
+	}
+
+	config, err = load(t, []string{"--max-file-size", "2147483648", "--max-bytes", "3221225472",
+		"--max-memory", "17179869184", root}, environment, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.MaxFileSize != 2<<30 || config.MaxBytes != 3<<30 || config.MaxMemory != 16<<30 {
+		t.Errorf("flags: %+v", config)
 	}
 }

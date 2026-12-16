@@ -48,6 +48,10 @@ func TestJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(buffer.Bytes(), &g); err != nil || len(g.Nodes) != 11 || len(g.Edges) != 4 {
 		t.Fatalf("round trip: %v, %d nodes, %d edges", err, len(g.Nodes), len(g.Edges))
 	}
+	// A line of text, as json.Encoder wrote it before the export was streamed.
+	if !bytes.HasSuffix(buffer.Bytes(), []byte("}\n")) {
+		t.Errorf("the export does not end in a newline: %q", buffer.Bytes()[max(0, buffer.Len()-10):])
+	}
 }
 
 // Verifies: REQ-EXP-002

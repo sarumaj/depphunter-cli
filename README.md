@@ -434,10 +434,12 @@ extension shows as a notification). A run the scan's budgets, the time limit or
 the memory guard cut short keeps the extraction cache entries of the files it
 did not reach. Under `--watch`, a re-analysis that the time limit or the memory
 guard stopped replaces the map when the project's files changed since the map
-shown, or when it has read at least as large a share of the project's files. When
-it is not put in place, the banner says "Map not updated" and why, the VS Code
-extension shows a notification (once, not on every save), and the directories
-it found are watched all the same; the next change analyzes again.
+shown, when it has read at least as large a share of the project's files, or
+when it read every file edited since (by size or modification time) and at least
+90 % of the share the map shown read. When it is not put in place,
+the banner says "Map not updated" and why, the VS Code extension shows a
+notification (once, not on every save), and the directories it found are
+watched all the same; the next change analyzes again.
 
 The memory limit is `--max-memory` when given, else `GOMEMLIMIT`, else three
 quarters of the smaller of the process's cgroup limit (a container's or a
@@ -446,11 +448,15 @@ memory, else 4 GiB. Where other processes share that limit, three quarters of
 it may still be more than is free. The Go runtime collects harder as the heap
 nears the limit, and an analysis stops once its live heap has grown by half of
 what was left under the limit when it started; the other half is for encoding
-and serving the graph. A `--watch` re-analysis may grow the heap by as much as
-the first analysis could, on top of the map it is about to replace, but never
-past 90 % of the limit. The symbols, which are made into map nodes only once
-every file is read (see Symbols above), are counted at 400 bytes each before
-every plugin, and the guard is read again while they are placed.
+and serving the graph, which is streamed: the JSON export a node at a time, and
+the served map straight into gzip, the only copy kept. A `--watch` re-analysis
+may grow the heap by as much as the first analysis could, on top of the map it is
+about to replace, but never past 90 % of the limit; when the map shown leaves it
+no room at all, the banner says so. The symbols, which are made into map nodes
+only once every file is read (see Symbols above), are counted at 360 bytes each
+plus their file's path before every plugin, and the guard is read again while
+they are placed. The warning says which of these stopped the analysis: the
+allowance, the 90 % ceiling, or the symbols still to be placed.
 
 Listing a tree, depphunter never follows a symbolic link (a link back up the
 tree or to `/` cannot loop it), never opens a socket, named pipe or device,
@@ -478,6 +484,13 @@ Known limits:
 - Through git, what `.gitignore` does not ignore is listed by git before any
   budget applies: an untracked tree of millions of files costs git the time to
   list it, though depphunter holds no more than the cut.
+- Under `--watch`, every re-analysis reads every file again: to count its
+  lines, and to hash it for the cache. On a large tree near the memory limit,
+  where little is left for the page cache, that is a lot of reading, and a slow
+  disk shows it.
+- Under `--watch`, a re-analysis that read an edit but less than 90 % of what
+  the map shown read is not shown, and neither is the edit, until a change lets
+  one read more or the project's files change.
 - At the default budgets a map can hold a million symbols: a JSON document of
   about 170 MB that takes a browser tab around a gigabyte to build. A desktop
   browser manages; a VS Code webview or a small machine may not, and

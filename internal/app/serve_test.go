@@ -3,11 +3,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sarumaj/depphunter-cli/internal/analyze"
 	"github.com/sarumaj/depphunter-cli/internal/config"
@@ -52,8 +55,11 @@ func TestNotBetter(t *testing.T) {
 		{"a stop replaces a map with files deleted since", mapOf(more, "memory", 0, 0, 2), mapOf(ten, "memory", 0, 0, 5), false},
 		{"a file missing from a stop that missed directories is no change", mapOf(more, "memory", 0, 0, 2), mapOf(ten, "memory", 0, 1, 5), true},
 		{"the budgets' own cut replaces anything", mapOf(ten, "", 0, 0, 0), mapOf(ten, "", 1000, 0, 0), false},
+		// The files a budget left out count against what was read: 10 of 20 on the
+		// map shown, 6 of 10 on the next.
+		{"a stop replaces a map that read a smaller share once left-out files count", mapOf(ten, "memory", 10, 0, 0), mapOf(ten, "memory", 0, 0, 4), false},
 	} {
-		if got := notBetter(c.shown, c.next) != ""; got != c.keep {
+		if got := notBetter(c.shown, c.next, nil, nil, false) != ""; got != c.keep {
 			t.Errorf("%s: kept %v, want %v", c.name, got, c.keep)
 		}
 	}
@@ -188,5 +194,61 @@ func TestMapNotUpdatedIsLoggedOnce(t *testing.T) {
 	r.run()
 	if n := strings.Count(out.String(), "warning: map not updated"); n != 1 {
 		t.Errorf("logged %d times, want once:\n%s", n, out.String())
+	}
+}
+
+// An edit the stopped re-analysis read replaces the map when it covers at least 0.9
+// of what the map shown does, though less: the edit is what the reader is waiting
+// for. Below that floor it does not - a smaller cut on every save made the map flap -
+// nor when an edit was not read; and with no room at all beside the map shown, the
+// reason says so.
+//
+// Verifies: REQ-LANG-036
+func TestNotBetterTakesTheEditsItRead(t *testing.T) {
+	var hundred []string
+	for i := range 100 {
+		hundred = append(hundred, fmt.Sprintf("f%02d", i))
+	}
+	shown := mapOf(hundred, "memory", 0, 0, 20) // 0.8 read
+	for _, c := range []struct {
+		name         string
+		unread       int
+		edited, read []string
+		keep         bool
+	}{
+		{"an edit read, within the floor", 25, []string{"f01"}, []string{"f01"}, false},
+		{"an edit read, below the floor", 40, []string{"f01"}, []string{"f01"}, true},
+		{"one edit of two read", 25, []string{"f01", "f02"}, []string{"f01"}, true},
+		{"no edit", 25, nil, []string{"f01"}, true},
+	} {
+		read := map[string]bool{}
+		for _, p := range c.read {
+			read[p] = true
+		}
+		if got := notBetter(shown, mapOf(hundred, "memory", 0, 0, c.unread), c.edited, read, false) != ""; got != c.keep {
+			t.Errorf("%s: kept %v, want %v", c.name, got, c.keep)
+		}
+	}
+	reason := notBetter(shown, mapOf(hundred, "memory", 0, 0, 40), nil, nil, true)
+	if !strings.Contains(reason, "leaves no room") {
+		t.Errorf("reason %q, want no room", reason)
+	}
+}
+
+// An edit is a change of size or of modification time: a one-character change to an
+// import path keeps the size.
+//
+// Verifies: REQ-LANG-036
+func TestEditedBySizeOrTime(t *testing.T) {
+	at := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	stamp := func(size int64, modified time.Time) analyze.Stamp {
+		return analyze.Stamp{Size: size, Modified: modified}
+	}
+	before := map[string]analyze.Stamp{"a": stamp(10, at), "b": stamp(10, at), "c": stamp(10, at), "gone": stamp(1, at)}
+	after := map[string]analyze.Stamp{"a": stamp(10, at), "b": stamp(11, at), "c": stamp(10, at.Add(time.Second)), "new": stamp(1, at)}
+	got := edited(before, after)
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"b", "c"}) {
+		t.Errorf("edited %v, want [b c]", got)
 	}
 }

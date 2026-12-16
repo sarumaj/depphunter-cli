@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,7 +14,9 @@ import (
 // one of the UI's files - so that serving it again costs a comparison and a write.
 type encoded struct {
 	plain []byte
-	// gzipped is plain compressed, or nil when it is always served plain.
+	// gzipped is plain compressed, or nil when it is always served plain. With plain
+	// nil, it is the only copy, and a client that does not take gzip is served it
+	// decompressed as it is written.
 	gzipped []byte
 	// etag is the entity tag of plain, quoted and ready to compare.
 	etag        string
@@ -42,6 +45,11 @@ func (e *encoded) serve(w http.ResponseWriter, r *http.Request) {
 	if e.gzipped != nil && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		h.Set("Content-Encoding", "gzip")
 		body = e.gzipped
+	} else if body == nil && e.gzipped != nil {
+		if zr, err := gzip.NewReader(bytes.NewReader(e.gzipped)); err == nil {
+			io.Copy(w, zr)
+		}
+		return
 	}
 	if e.contentLength {
 		h.Set("Content-Length", strconv.Itoa(len(body)))

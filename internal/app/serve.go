@@ -14,6 +14,7 @@ import (
 
 	"github.com/cli/browser"
 
+	"github.com/sarumaj/depphunter-cli/internal/analyze"
 	"github.com/sarumaj/depphunter-cli/internal/editor"
 	"github.com/sarumaj/depphunter-cli/internal/findings"
 	"github.com/sarumaj/depphunter-cli/internal/graph"
@@ -134,7 +135,11 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 	resync(g)
 	a.warnPartial(g, stats, false)
 	// Implements: REQ-LANG-036
-	if reason := notBetter(a.shown, g); reason != "" {
+	read := make(map[string]bool, len(stats.ReadFiles))
+	for _, p := range stats.ReadFiles {
+		read[p] = true
+	}
+	if reason := notBetter(a.shown, g, edited(a.shownStamps, stats.Stamps), read, stats.NoRoom); reason != "" {
 		a.setStatus(mapServer, "map not updated: "+reason)
 		return
 	}
@@ -143,7 +148,7 @@ func (a *app) reanalyze(ctx context.Context, mapServer *server.Server, resync fu
 	if err := a.cache.Save(); err != nil {
 		log.Printf("cache not saved: %v", err)
 	}
-	a.shown = g
+	a.shown, a.shownStamps = g, stats.Stamps
 	changed, err := mapServer.Update(g, stats.ParsedFiles)
 	if err != nil {
 		log.Printf("update failed: %v", err)
@@ -167,22 +172,60 @@ func (a *app) setStatus(mapServer *server.Server, message string) {
 	mapServer.SetStatus(message)
 }
 
+// editCoverage is the share of the coverage of the map shown that a stopped
+// re-analysis must keep to replace it on the strength of the edits it read. Without a
+// floor, a re-analysis given the room left beside a large map - which reads little -
+// replaced it on every save, and the next, beside a small one, read much: the map
+// lost and regained the imports of ten thousand files a save.
+const editCoverage = 0.9
+
 // notBetter says why next, an analysis the time limit or the memory guard stopped,
 // should not replace shown, or "" when it should. It should when it was not stopped -
 // what the budgets leave out is the project's to change - when the project's files
 // changed, since a map of files that are gone is worse than any cut of the ones that
-// are there, or when it covers at least as much of the project as shown does. The
-// reason is worded the same each time, so that it is told once, not on every save.
+// are there, when it covers at least as much of the project as shown does, or when it
+// read every file edited since shown (edited; read: the files it parsed or took from
+// the cache) and covers at least editCoverage of what shown does. noRoom says the
+// re-analysis had no room at all beside the map shown. The reason is worded the same
+// each time, so that it is told once, not on every save.
 //
 // Implements: REQ-LANG-036
-func notBetter(shown, next *graph.Graph) string {
+func notBetter(shown, next *graph.Graph, edited []string, read map[string]bool, noRoom bool) string {
 	if next.Partial == nil || next.Partial.Stopped == "" || shown == nil {
 		return ""
 	}
 	if filesChanged(shown, next) || coverage(next) >= coverage(shown) {
 		return ""
 	}
+	if allRead(edited, read) && coverage(next) >= editCoverage*coverage(shown) {
+		return ""
+	}
+	if noRoom {
+		return "the map shown leaves no room under the memory limit for a re-analysis"
+	}
 	return fmt.Sprintf("the re-analysis stopped at its %s limit and covers less of the project than the map shown", next.Partial.Stopped)
+}
+
+// edited are the files whose size or modification time differ between two
+// analyses' stamps; files only one of them lists are filesChanged's.
+func edited(before, after map[string]analyze.Stamp) []string {
+	var out []string
+	for p, stamp := range after {
+		if old, ok := before[p]; ok && (old.Size != stamp.Size || !old.Modified.Equal(stamp.Modified)) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// allRead reports whether there are edits and every one of them was read.
+func allRead(edited []string, read map[string]bool) bool {
+	for _, p := range edited {
+		if !read[p] {
+			return false
+		}
+	}
+	return len(edited) > 0
 }
 
 // coverage is the share of the project g has read: the files on it that were read
