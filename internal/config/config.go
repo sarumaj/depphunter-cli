@@ -265,16 +265,23 @@ func RegisterFlags(flags *pflag.FlagSet) {
 	flags.StringP("output", "o", "", "output file for --export (default: stdout)")
 }
 
-// Settings a flag sets directly, by flag name.
+// Settings a flag sets directly, by flag name. The int64 flags are in int64Flags
+// instead.
 var flagKeys = map[string]string{
-	"addr": "addr", "max-file-size": "max_file_size", "watch": "watch",
-	"max-files": "max_files", "max-dirs": "max_dirs", "max-bytes": "max_bytes", "max-symbols": "max_symbols",
-	"max-time": "max_time", "max-memory": "max_memory",
+	"addr": "addr", "watch": "watch",
+	"max-files": "max_files", "max-dirs": "max_dirs", "max-symbols": "max_symbols", "max-time": "max_time",
 	"history-commits": "history_commits", "resolve-depth": "resolve_depth", "online": "online",
 	"explain": "explain",
 	"lsp":     "lsp", "lsp-timeout": "lsp_timeout", "editor": "editor", "python": "python",
 	"theme": "ui.theme", "color-by": "ui.color_by", "height-scale": "ui.height_scale", "style": "ui.style",
 	"show-std": "ui.show_std", "expand-depth": "ui.expand_depth",
+}
+
+// Settings an int64 flag sets, by flag name. They are not bound like flagKeys:
+// viper reads a bound integer flag through cast.ToInt, which on a 32-bit build
+// wraps --max-memory 2147483648 to 0, so Load sets them itself when given.
+var int64Flags = map[string]string{
+	"max-file-size": "max_file_size", "max-bytes": "max_bytes", "max-memory": "max_memory",
 }
 
 // Settings a --no-* flag turns off.
@@ -361,6 +368,15 @@ func Load(flags *pflag.FlagSet, arguments []string, userDirectory string) (Confi
 	for name, key := range flagKeys {
 		if err := v.BindPFlag(key, flags.Lookup(name)); err != nil {
 			return config, err
+		}
+	}
+	for name, key := range int64Flags {
+		if flags.Changed(name) {
+			value, err := flags.GetInt64(name)
+			if err != nil {
+				return config, err
+			}
+			v.Set(key, value)
 		}
 	}
 	for name, key := range negatedFlags {
