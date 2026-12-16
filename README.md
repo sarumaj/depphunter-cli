@@ -434,8 +434,9 @@ extension shows as a notification). A run the scan's budgets, the time limit or
 the memory guard cut short keeps the extraction cache entries of the files it
 did not reach. Under `--watch`, a re-analysis that the time limit or the memory
 guard stopped replaces the map when the project's files changed since the map
-shown, when it read every file whose size changed since, or when it has read at
-least as large a share of the project's files. When it is not put in place,
+shown, when it has read at least as large a share of the project's files, or
+when it read every file edited since (by size or modification time) and at least
+90 % of the share the map shown read. When it is not put in place,
 the banner says "Map not updated" and why, the VS Code extension shows a
 notification (once, not on every save), and the directories it found are
 watched all the same; the next change analyzes again.
@@ -483,6 +484,13 @@ Known limits:
 - Through git, what `.gitignore` does not ignore is listed by git before any
   budget applies: an untracked tree of millions of files costs git the time to
   list it, though depphunter holds no more than the cut.
+- Under `--watch`, every re-analysis reads every file again: to count its
+  lines, and to hash it for the cache. On a large tree near the memory limit,
+  where little is left for the page cache, that is a lot of reading, and a slow
+  disk shows it.
+- Under `--watch`, a re-analysis that read an edit but less than 90 % of what
+  the map shown read is not shown, and neither is the edit, until a change lets
+  one read more or the project's files change.
 - At the default budgets a map can hold a million symbols: a JSON document of
   about 170 MB that takes a browser tab around a gigabyte to build. A desktop
   browser manages; a VS Code webview or a small machine may not, and

@@ -425,10 +425,11 @@ held:
   entries of files it did not reach survive to the next run; one short of
   symbols only prunes as usual.
 - Under `--watch`, `app.reanalyze` does not replace a map with a stopped one
-  that read a smaller share of the same files and missed an edit
-  (`notBetter`: `coverage`, `filesChanged`, `editsRead` against
-  `Stats.ReadFiles`). It publishes why with `server.SetStatus` (the `status`
-  event, and a stream's greeting), logs `warning: map not updated: …` when the
+  that read a smaller share of the same files, unless it read every edit
+  (`edited`, by `Stats.Stamps`: size and modification time; against
+  `Stats.ReadFiles`) and kept `editCoverage` of the share (`notBetter`). It
+  publishes why with `server.SetStatus` (the `status` event, and a stream's
+  greeting), logs `warning: map not updated: …` when the
   reason changes (`app.setStatus`), and resyncs the watcher all the same.
   `internal/app/serve_test.go` drives it with an analysis of its own
   (`app.run`).
