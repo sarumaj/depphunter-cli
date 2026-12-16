@@ -542,6 +542,12 @@ func TestServedGraphMatchesTheDocument(t *testing.T) {
 	if again.fingerprint != snapshot.fingerprint {
 		t.Error("a later run of the same analysis fingerprinted differently")
 	}
+	// What was left out is part of what the map is of: the banner changes with it.
+	other := later
+	other.Partial = &graph.PartialAnalysis{Warnings: []string{"left out"}, Files: 4, Stopped: "memory"}
+	if third, err := newSnapshot(&other, 3); err != nil || third.fingerprint == snapshot.fingerprint {
+		t.Errorf("a different partial fingerprinted the same (%v)", err)
+	}
 }
 
 // Verifies: REQ-SRV-013, REQ-SRV-014

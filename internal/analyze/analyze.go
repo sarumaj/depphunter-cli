@@ -111,9 +111,19 @@ type Stats struct {
 	// or taken from the cache.
 	ReadFiles   []string
 	ParsedFiles []string // paths whose contents were (re-)parsed
+	// Stamps are every listed file's size and modification time, which tell a
+	// --watch re-analysis which files were edited since the map shown.
+	Stamps map[string]Stamp
 	// Resolution is Options.Trace, filled in, for callers that would rather not keep
 	// hold of what they passed.
 	Resolution *trace.Report
+}
+
+// Stamp is a file's size and modification time: one that differs from the last
+// analysis's is a file edited since.
+type Stamp struct {
+	Size     int64
+	Modified time.Time
 }
 
 // heapLive reads the live heap for the memory guard, and watchEvery is how often the
@@ -152,6 +162,10 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 		return nil, stats, fmt.Errorf("scanning %s: %w", root, err)
 	}
 	files := scanned.Files
+	stats.Stamps = make(map[string]Stamp, len(files))
+	for _, f := range files {
+		stats.Stamps[f.Path] = Stamp{Size: f.Size, Modified: f.Modified}
+	}
 	stats.Files, stats.Skipped, stats.Resolution = len(files), scanned.Skipped, options.Trace
 	if t, ok := options.Registry.(Traced); ok {
 		t.Trace(options.Trace)

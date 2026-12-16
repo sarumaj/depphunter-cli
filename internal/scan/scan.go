@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -40,6 +41,9 @@ type File struct {
 	// Interpreter is the program a script's "#!" line runs ("bash", "python3"), read
 	// through /usr/bin/env; "" when the file has no such line.
 	Interpreter string
+	// Modified is when the file was last written, as it was listed or measured: with
+	// Size, what tells an edit apart from a file left alone (a --watch re-analysis).
+	Modified time.Time
 	// measured is set once measure has run on the file.
 	measured bool
 }
@@ -134,8 +138,9 @@ var homeIgnore = []string{
 
 // entry is a file a lister found, with its size.
 type entry struct {
-	path string
-	size int64
+	path     string
+	size     int64
+	modified time.Time
 }
 
 // Scan lists and measures root's files; see Run.
@@ -177,7 +182,7 @@ func Run(ctx context.Context, root string, options Options) (*Result, error) {
 	for _, e := range entries {
 		files = append(files, &File{
 			Path: e.path, AbsolutePath: filepath.Join(root, filepath.FromSlash(e.path)),
-			Language: Language(e.path), Size: e.size,
+			Language: Language(e.path), Size: e.size, Modified: e.modified,
 		})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
@@ -475,7 +480,7 @@ func gitFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, er
 					skipped.Mounts++
 				}
 			default:
-				entries = append(entries, entry{path: p, size: fileInfo.Size()})
+				entries = append(entries, entry{path: p, size: fileInfo.Size(), modified: fileInfo.ModTime()})
 				if untracked && limit > 0 && len(entries) >= limit {
 					cut = true
 					return false
@@ -605,11 +610,12 @@ func walkFiles(ctx context.Context, root string, r rules, b *budget) ([]entry, e
 						continue
 					}
 					var size int64
+					var modified time.Time
 					if info, err := d.Info(); err == nil {
-						size = info.Size()
+						size, modified = info.Size(), info.ModTime()
 					}
 					if b.file(directory, size) {
-						entries = append(entries, entry{path: relative, size: size})
+						entries = append(entries, entry{path: relative, size: size, modified: modified})
 					}
 				default:
 					skipped.Special++
@@ -763,7 +769,7 @@ func measure(f *File, maxSize int64) {
 	if err != nil {
 		return
 	}
-	f.Size = fileInfo.Size()
+	f.Size, f.Modified = fileInfo.Size(), fileInfo.ModTime()
 	if maxSize > 0 && f.Size > maxSize {
 		f.TooLarge = true
 		return

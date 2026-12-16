@@ -513,3 +513,22 @@ func TestGitIsToldWhatTheHomeDirectoryKeeps(t *testing.T) {
 		}
 	}
 }
+
+// Every file carries when it was last written, measured or only listed: with its
+// size, that is how a --watch re-analysis tells an edit.
+//
+// Verifies: REQ-LANG-036
+func TestFilesCarryTheirModificationTime(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, tiered)
+	r, err := Run(context.Background(), root, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range r.Files {
+		info, err := os.Stat(f.AbsolutePath)
+		if err != nil || !f.Modified.Equal(info.ModTime()) {
+			t.Errorf("%s: modified %v, want %v", f.Path, f.Modified, info.ModTime())
+		}
+	}
+}
