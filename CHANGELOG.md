@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file. The release bot
 writes each version's section from the commits (Conventional Commits) and the hand-written
 Unreleased section.
 
+## 3.6.0 - 2026-12-21
+
+### Added
+
+- hold the analysis to budgets and a memory limit instead of crashing on huge trees
+
+### Fixed
+
+- read the int64 flags with GetInt64, so --max-memory survives 32-bit builds
+- bound --watch's edit rule, detect edits by mtime, test the stop causes (review 5)
+- stream the encoding after the analysis and let edits through --watch (review 4)
+- address review 3 of the large-tree guard (#45)
+- address review 2 of the large-tree guard (#44)
+- address review 1 of the large-tree guard
+
+### Dependencies
+
+- update all non-major dependencies
+
 ## 3.5.5 - 2026-12-14
 
 ### Fixed
