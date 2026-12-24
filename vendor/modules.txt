@@ -5,7 +5,7 @@ github.com/BurntSushi/toml/internal
 # github.com/cli/browser v1.3.0
 ## explicit; go 1.21
 github.com/cli/browser
-# github.com/emicklei/dot v1.11.0
+# github.com/emicklei/dot v1.11.1
 ## explicit; go 1.13
 github.com/emicklei/dot
 # github.com/fsnotify/fsnotify v1.10.1

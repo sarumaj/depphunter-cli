@@ -1,7 +1,6 @@
 ## dot - little helper package in Go for the graphviz dot language
 
 [![Go](https://github.com/emicklei/dot/actions/workflows/go.yml/badge.svg)](https://github.com/emicklei/dot/actions/workflows/go.yml)
-[![Go Report Card](https://goreportcard.com/badge/github.com/emicklei/dot)](https://goreportcard.com/report/github.com/emicklei/dot)
 [![GoDoc](https://pkg.go.dev/badge/github.com/emicklei/dot)](https://pkg.go.dev/github.com/emicklei/dot)
 [![codecov](https://codecov.io/gh/emicklei/dot/branch/master/graph/badge.svg)](https://codecov.io/gh/emicklei/dot)
 
@@ -130,9 +129,9 @@ flowchart LR;n8-->n3;subgraph one;n2("a1");n3("a2");n2-->n3;end;subgraph three;n
 |attr|type|description|
 |----|----|-----------|
 |link|Edge|examples are {-->,-.->,--x,o--o}|
-|shape|Node|examples are {MermaidShapeRound,MermaidShapeCircle,MermaidShapeTrapezoid}
+|shape|Node|examples are {MermaidShapeRound,MermaidShapeCircle,MermaidShapeTrapezoid}|
 |style|Node|example is fill:#90EE90|
-|animate|Edge| Attr("animate","true)|
+|animate|Edge| Attr("animate","true")|
 |linkStyle|Edge| Attr("linkStyle","stroke:red")|
 
 ## extensions
@@ -146,4 +145,4 @@ See also package `dot/dotx` for types that can help in constructing complex grap
 	go test -coverprofile=coverage.out ./...
 	go tool cover -html=coverage.out
 
-(c) 2015-2023, http://ernestmicklei.com. MIT License.
+&copy; 2015-2026, http://ernestmicklei.com. MIT License.
