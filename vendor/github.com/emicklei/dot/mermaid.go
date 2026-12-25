@@ -19,9 +19,10 @@ var (
 	MermaidShapeStadium    = shape{"([", "])"}
 	MermaidShapeSubroutine = shape{"[[", "]]"}
 	MermaidShapeCylinder   = shape{"[(", ")]"}
+	MermaidShapeCircle     = shape{"((", "))"}
 	//Deprecated: use MermaidShapeCircle instead
-	MermaidShapeCirle            = shape{"((", "))"}
-	MermaidShapeCircle           = shape{"((", "))"}
+	//go:fix inline
+	MermaidShapeCirle            = MermaidShapeCircle
 	MermaidShapeAsymmetric       = shape{">", "]"}
 	MermaidShapeRhombus          = shape{"{", "}"}
 	MermaidShapeTrapezoid        = shape{"[/", "\\]"}
@@ -65,17 +66,20 @@ func diagram(g *Graph, diagramType string, orientation int) string {
 		sb.WriteString("TD")
 	}
 	writeEnd(sb)
-	diagramGraph(g, sb)
+	// Mermaid numbers the edges of the whole diagram, subgraphs included
+	edgeCount := diagramGraph(g, sb, 0)
 	for _, id := range g.sortedSubgraphsKeys() {
 		each := g.subgraphs[id]
 		fmt.Fprintf(sb, "subgraph %s [%s];\n", id, each.attributes["label"])
-		diagramGraph(each, sb)
+		edgeCount = diagramGraph(each, sb, edgeCount)
 		fmt.Fprintln(sb, "end;")
 	}
 	return sb.String()
 }
 
-func diagramGraph(g *Graph, sb *strings.Builder) {
+// diagramGraph writes the nodes and edges of g, numbering its edges from edgeCount,
+// and returns the number of the next edge.
+func diagramGraph(g *Graph, sb *strings.Builder, edgeCount int) int {
 	// graph nodes
 	for _, key := range g.sortedNodesKeys() {
 		nodeShape := MermaidShapeRound
@@ -106,7 +110,7 @@ func diagramGraph(g *Graph, sb *strings.Builder) {
 		}
 		fmt.Fprintf(sb, "\tn%d%s%s%s;\n", each.seq, nodeShape.open, escape(txt), nodeShape.close)
 		if style := each.GetAttr("style"); style != nil {
-			fmt.Fprintf(sb, "\tstyle n%d %s\n", each.seq, style.(string))
+			fmt.Fprintf(sb, "\tstyle n%d %v\n", each.seq, style)
 		}
 	}
 	// all edges
@@ -115,7 +119,6 @@ func diagramGraph(g *Graph, sb *strings.Builder) {
 	if g.graphType == "graph" {
 		denoteEdge = "---"
 	}
-	edgeCount := 0
 	for _, each := range g.sortedEdgesFromKeys() {
 		all := g.edgesFrom[each]
 		for _, each := range all {
@@ -146,15 +149,16 @@ func diagramGraph(g *Graph, sb *strings.Builder) {
 			fmt.Fprintf(sb, "\tn%d %s%s%s n%d;\n", each.from.seq, id, link, escapedLabel, each.to.seq)
 			// check for linkStyle
 			if style := each.GetAttr("linkStyle"); style != nil {
-				fmt.Fprintf(sb, "\tlinkStyle %d %s\n", edgeCount, style.(string))
+				fmt.Fprintf(sb, "\tlinkStyle %d %v\n", edgeCount, style)
 			}
 			// check for animate
 			if animate := each.GetAttr("animate"); animate != nil {
-				fmt.Fprintf(sb, "\te%d@{animate: %s}\n", edgeCount, animate.(string))
+				fmt.Fprintf(sb, "\te%d@{animate: %v}\n", edgeCount, animate)
 			}
 			edgeCount++
 		}
 	}
+	return edgeCount
 }
 
 func edgeNeedsID(e Edge) bool {
@@ -176,7 +180,7 @@ func lookupShape(shapeName string) (shape, bool) {
 		return MermaidShapeCircle, true
 	case "cylinder":
 		return MermaidShapeCylinder, true
-	case "rhombux":
+	case "rhombus", "rhombux":
 		return MermaidShapeRhombus, true
 	case "stadium":
 		return MermaidShapeStadium, true
