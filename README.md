@@ -27,8 +27,13 @@ browser.
 - **The islands** are external ecosystems - Go modules, a standard library, npm
   - with one building per dependency.
 - **Selecting** a node shows what it depends on and what depends on it, as arcs
-  over the map with an arrow at the far end of each. Double-clicking expands or
-  collapses a directory or a file; a file expands into its symbols.
+  over the map with an arrow at the far end of each, and draws an ink line
+  around it (a thinner one around the building under the pointer). Chevrons
+  along each arc point at its target and flow toward it for two seconds after a
+  selection. Double-clicking expands or collapses a directory or a file; a file
+  expands into its symbols. Fit, Reset, the quarter turns and a selection made
+  from the panel or the search glide the view to where it goes; with reduced
+  motion asked for by the system, the view jumps and the chevrons stand still.
 - **Walk mode** (`V`) presents the same map in first person on a small planet.
   `WASD` moves, the mouse looks and `Space` jumps. The walker holds a tool,
   drawn in the hands at the end of an arm; using it on a building selects the

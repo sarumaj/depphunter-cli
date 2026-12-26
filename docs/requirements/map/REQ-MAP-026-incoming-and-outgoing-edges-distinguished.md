@@ -13,7 +13,7 @@ verification:
 
 The system **shall** draw a selection's outgoing edges ("depends on") and
 incoming edges ("used by") in two distinct colors, and **shall** show each
-aggregated arc's edge count, as a tube thickness growing with the count and as a
+aggregated arc's edge count, as an arc width growing with the count and as a
 count in the side panel's dependency lists.
 
 ## Rationale

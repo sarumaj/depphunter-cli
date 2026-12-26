@@ -534,20 +534,25 @@ describe('arcs', () => {
     assert.ok(a.arcs.some(x => x.to === L.byNode.get('d:lib')));
   });
 
-  // Verifies: REQ-MAP-009
-  it('end in an arrow head at the target', () => {
+  // Verifies: REQ-MAP-009, REQ-MAP-070
+  it('end in an arrow head at the target, all of them one mesh', () => {
     const { model, vis, L } = draw(repository(), { expanded: ['d:src'] });
     const { arcs } = focusArcs(model, model.byId.get('f:main.go'), focusOptions(L, vis, { outColor: '#ff0000' }));
     // setArcs only needs somewhere to put the meshes; the rest of MapScene is WebGL.
-    const fake = { edgeGroup: new THREE.Group(), bendable: m => m, requestRender() {} };
+    const fake = { edgeGroup: new THREE.Group(), ribbonUniforms: {}, bendable: m => m, requestRender() {}, setAnimated() {} };
     MapScene.prototype.setArcs.call(fake, arcs);
-    const meshes = fake.edgeGroup.children;
-    assert.equal(meshes.length, 2 * arcs.length, 'an arc is not a tube and a head');
+    clearTimeout(fake.flowTimer);
+    assert.equal(fake.edgeGroup.children.length, 1, 'the arcs are not one mesh');
+    const geometry = fake.edgeGroup.children[0].geometry;
+    const at = geometry.getAttribute('position'), shape = geometry.getAttribute('aShape');
+    const perArc = at.count / arcs.length;
     arcs.forEach((a, i) => {
-      const head = meshes[2 * i + 1];
-      assert.equal(head.geometry.type, 'ConeGeometry');
-      const d = (b, p) => Math.hypot(p.x - b.x, p.z - b.z);
-      assert.ok(d(a.to, head.position) < d(a.from, head.position), `the head of arc ${i} is at its source`);
+      // The widest point of each arc is its head, and it is near the target.
+      let widest = i * perArc;
+      for (let v = i * perArc; v < (i + 1) * perArc; v++) if (shape.getX(v) > shape.getX(widest)) widest = v;
+      const d = b => Math.hypot(at.getX(widest) - b.x, at.getZ(widest) - b.z);
+      assert.ok(shape.getX(widest) > 1, `arc ${i} has no head`);
+      assert.ok(d(a.to) < d(a.from), `the head of arc ${i} is at its source`);
     });
   });
 
@@ -555,7 +560,7 @@ describe('arcs', () => {
   it('are curves to stroke where there is no WebGL to draw a tube with', () => {
     const { model, vis, L } = draw(repository(), { expanded: ['d:src'] });
     const { arcs } = focusArcs(model, model.byId.get('f:main.go'), focusOptions(L, vis, { outColor: '#ff0000' }));
-    const fake = { flat: true, edgeGroup: new THREE.Group(), bendable: m => m, requestRender() {} };
+    const fake = { flat: true, edgeGroup: new THREE.Group(), bendable: m => m, requestRender() {}, setAnimated() {} };
     MapScene.prototype.setArcs.call(fake, arcs);
     const curve = fake.edgeGroup.children[0], at = curve.geometry.getAttribute('position');
     assert.ok(curve.isLineSegments && at.count === 64, 'an arc is not 32 segments of a line');
