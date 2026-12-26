@@ -25,6 +25,7 @@ import { reducedMotion } from '../walk/walkbase.js';
 import { Lens } from './lens.js';
 import { installHaze } from './haze.js';
 import { bakeSky, bakeWidth } from '../walk/skybake.js';
+import { Mirror } from '../walk/mirror.js';
 
 const ISO_POLAR = Math.acos(1 / Math.sqrt(3)); // true isometric elevation (35.26°)
 
@@ -151,7 +152,10 @@ export class MapScene {
     this.maskData = null;
     this.maskReading = null; // the readback under way, where it does not wait (handMask)
     this.maskReady = false;
-    this.planet = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 48), waterMaterial(this.curve));
+    // The city's reflection in the planet's water (walk/mirror.js, reflect).
+    this.mirror = new Mirror();
+    this.mirrorUniforms = { uMirror: { value: null }, uMirrorMatrix: { value: this.mirror.matrix }, uMirrorOn: { value: 0 } };
+    this.planet = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 48), waterMaterial(this.curve, this.mirrorUniforms));
     this.sky = makeSky(this.curve);
     this.planet.visible = this.sky.visible = false;
     // The isometric map's sea: a flat plane at the islands' feet, far larger than any
@@ -206,6 +210,7 @@ export class MapScene {
     this.dropProps();
     if (this.lens) this.lens.dispose();
     this.lens = null;
+    this.mirror.dispose();
     lost.dispose();
     // The ink line is a shader's (setInk).
     if (this.ink) {
@@ -478,6 +483,7 @@ export class MapScene {
   setWalking(on, radius) {
     if (on && this.flat) return; // the street is all shader (flat.js)
     this.walking = on;
+    this.mirrorSettled = false; // each walk tries the reflection afresh (reflect)
     this.curve.uBend.value = on ? 1 : 0;
     this.resolution.rest();
     if (radius) this.setRadius(radius);
@@ -1180,6 +1186,7 @@ export class MapScene {
     ribbons.uFlow.value = clamp((performance.now() - this.flowStarted) / 1000, 0, FLOW_SECONDS) * FLOW_SPEED;
     this.updateDetails();
     if (this.walking) this.stepSky();
+    this.reflect();
     this.cullProps(this.view);
     const lens = this.lensFor();
     this.curve.uEmit.value = lens ? EMIT : 1;
@@ -1210,6 +1217,45 @@ export class MapScene {
     }
     this.stats?.frame(performance.now(), performance.now() - started, r.info.render);
     return r.domElement;
+  }
+
+  /**
+   * Draws the city's reflection in the sea (walk/mirror.js) for the water to show:
+   * walking, in the city style, before the frame's own passes. It is the world drawn a
+   * second time, at a quarter of the pixels, with the far props coarser; so where the
+   * dynamic resolution has had to draw walk mode smaller it stops, and stays stopped
+   * for the rest of the walk, rather than come and go as the frame rate does. The Glow
+   * setting off draws none either.
+   *
+   * Implements: REQ-WALK-068
+   */
+  reflect() {
+    const u = this.mirrorUniforms;
+    if (this.walking && this.resolution.scale < 1) this.mirrorSettled = true;
+    const on = this.walking && !this.flat && this.style === 'city' && this.glow !== 'off' && !this.mirrorSettled;
+    u.uMirrorOn.value = on ? 1 : 0;
+    if (!on) return;
+    const r = this.renderer, size = r.getDrawingBufferSize(_buffer);
+    const target = this.mirror.size(size.x, size.y);
+    if (!this.mirror.place(this.walkCamera, -WATER_DEPTH)) {
+      u.uMirrorOn.value = 0;
+      return;
+    }
+    const camera = this.mirror.camera;
+    this.cullProps(camera, this.container.clientHeight * 0.5);
+    // Neither the water itself nor the sky, which follows the eye and is the fog's
+    // color where the reflection meets it.
+    const shown = [this.planet.visible, this.sky.visible];
+    this.planet.visible = this.sky.visible = false;
+    const was = r.getRenderTarget();
+    try {
+      r.setRenderTarget(target);
+      r.render(this.scene, camera);
+    } finally {
+      r.setRenderTarget(was);
+      [this.planet.visible, this.sky.visible] = shown;
+    }
+    u.uMirror.value = target.texture;
   }
 
   /**
@@ -1295,11 +1341,17 @@ export class MapScene {
       this.filmTarget = new THREE.WebGLRenderTarget(FILM_W, FILM_H);
       this.filmTarget.texture.colorSpace = this.renderer.outputColorSpace;
     }
-    const r = this.renderer;
+    const r = this.renderer, mirror = this.mirrorUniforms.uMirrorOn, reflecting = mirror.value;
     this.cullProps(camera, FILM_H);
-    r.setRenderTarget(this.filmTarget);
-    r.render(this.scene, camera);
-    r.setRenderTarget(null);
+    // The sea's reflection was drawn for the walker's eye, not for this camera.
+    mirror.value = 0;
+    try {
+      r.setRenderTarget(this.filmTarget);
+      r.render(this.scene, camera);
+    } finally {
+      r.setRenderTarget(null);
+      mirror.value = reflecting;
+    }
     this.cullProps(this.view);
     return this.filmTarget.texture;
   }
