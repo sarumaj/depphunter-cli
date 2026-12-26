@@ -23,6 +23,8 @@ import { FLOW_SECONDS, arcCurve, arcWidth, ribbonGeometry, ribbonMaterial, ribbo
 import { HOVERED_PX, SELECTED_PX, inkMaterial, inkMesh } from './ink.js';
 import { reducedMotion } from '../walk/walkbase.js';
 import { Lens } from './lens.js';
+import { installHaze } from './haze.js';
+import { bakeSky, bakeWidth } from '../walk/skybake.js';
 
 const ISO_POLAR = Math.acos(1 / Math.sqrt(3)); // true isometric elevation (35.26°)
 
@@ -43,6 +45,10 @@ const FILM_W = 192, FILM_H = 144;
 const MOVES = new Set(['circuit', 'galaxy']);
 // How far the clouds go across the sky for a unit the wind blows: they are high up.
 const CLOUD_DRIFT = 0.01;
+// How many strips walk mode's sky is painted in, one a frame (stepSky).
+const STRIPS = 16;
+// How far round the sky a painted sky's clouds turn for a unit they drift.
+const CLOUD_SPIN = 0.012;
 
 export class MapScene {
   /**
@@ -68,6 +74,7 @@ export class MapScene {
     }
     this.onFlat = null; // told when WebGL is lost while the map is open (goFlat)
     if (this.flat) this.renderer = new FlatRenderer();
+    else installHaze(); // walk mode's fog, warmed toward the sun (haze.js)
     // Every pixel is filled on the CPU without it, so there are no more of them than
     // the page has.
     this.pixelRatio = this.flat ? 1 : Math.min(window.devicePixelRatio, 2);
@@ -278,7 +285,52 @@ export class MapScene {
     this.ribbonUniforms.uGlow.value = new THREE.Color(colors.water).getHSL({}).l < 0.3 || night ? 1 : 0;
     if (this.props) setNight(this.props, night);
     if (this.walking) this.scene.fog.color.set(colors.sky);
+    if (this.walking) this.paintSky();
     this.requestRender();
+  }
+
+  /**
+   * Starts painting walk mode's sky again (skybake.js) if what it shows has changed
+   * since it was last painted: the style, the theme's colors, night. The painting is
+   * done a strip a frame (stepSky), so that no frame waits for all of it - on a GPU
+   * drawn in software, all of it at once is seconds - and the sky is worked out live
+   * until it is finished. Then nothing a frame.
+   *
+   * Implements: REQ-WALK-067
+   */
+  paintSky() {
+    // A GPU that cannot draw into half floats keeps the sky worked out live.
+    if (this.flat || !this.colors || !this.halfFloats()) return;
+    const u = this.sky.material.uniforms;
+    const key = [this.style, u.uTop.value.getHexString(), u.uHorizon.value.getHexString(), this.curve.uNight.value].join('|');
+    if (key === this.skyPainted || key === this.skyPainting?.key) return;
+    this.skyPainting = { key, strip: 0, width: bakeWidth(this.renderer) };
+    if ('BAKED' in this.sky.material.defines) {
+      delete this.sky.material.defines.BAKED; // live until the new painting is done
+      this.sky.material.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Paints the next strip of the sky being painted (paintSky), and shows it once done.
+   * A strip that cannot be painted ends the painting, and the sky stays live: walk
+   * mode's frame is not the place to fail.
+   */
+  stepSky() {
+    const painting = this.skyPainting;
+    if (!painting) return;
+    try {
+      this.skyTarget = bakeSky(this.renderer, this.sky, painting.width, this.skyTarget, painting.strip, STRIPS);
+    } catch {
+      this.skyPainting = null;
+      return;
+    }
+    if (++painting.strip < STRIPS) return;
+    this.skyPainting = null;
+    this.skyPainted = painting.key;
+    this.sky.material.uniforms.uBaked.value = this.skyTarget.texture;
+    this.sky.material.defines.BAKED = '';
+    this.sky.material.needsUpdate = true;
   }
 
   /**
@@ -295,6 +347,7 @@ export class MapScene {
     // Two of the three have something moving in them, and the map view is drawn on
     // demand, so they have to ask for a ticker. The style knows; nobody else has to.
     this.setAnimated(MOVES.has(id));
+    if (this.walking) this.paintSky();
     if (this.boxes) this.setBoxes(this.boxes, this.boxColors);
     this.requestRender();
   }
@@ -316,6 +369,12 @@ export class MapScene {
     this.requestRender();
   }
 
+  /** Whether the GPU can draw into half floats (the finishing pass, the painted sky). */
+  halfFloats() {
+    const extensions = this.renderer.extensions;
+    return !!(extensions?.has('EXT_color_buffer_float') || extensions?.has('EXT_color_buffer_half_float'));
+  }
+
   /**
    * The finishing pass, made on first use; null when the setting is off or the GPU
    * cannot draw into half floats, which a light brighter than white needs.
@@ -324,8 +383,7 @@ export class MapScene {
     if (this.glow === 'off') return null;
     if (!this.lens && this.lens !== false) {
       const r = this.renderer;
-      const floats = r.extensions?.has('EXT_color_buffer_float') || r.extensions?.has('EXT_color_buffer_half_float');
-      this.lens = floats ? new Lens(Math.min(4, r.capabilities?.maxSamples ?? 0)) : false;
+      this.lens = this.halfFloats() ? new Lens(Math.min(4, r.capabilities?.maxSamples ?? 0)) : false;
     }
     return this.lens || null;
   }
@@ -474,7 +532,11 @@ export class MapScene {
 
   /** Moves the clouds on with the wind (walk.js), `wind` being in units a second. */
   driftClouds(wind, deltaTime) {
-    this.sky.material.uniforms.uCloud.value.addScaledVector({ x: wind.x, y: wind.z }, deltaTime * CLOUD_DRIFT);
+    if (reducedMotion()) return; // the sky holds still for whoever asked for that
+    const u = this.sky.material.uniforms;
+    u.uCloud.value.addScaledVector({ x: wind.x, y: wind.z }, deltaTime * CLOUD_DRIFT);
+    // ... and a painted sky's clouds turn round it, as far as the wind has gone.
+    u.uSpin.value = (u.uSpin.value + Math.hypot(wind.x, wind.z) * deltaTime * CLOUD_DRIFT * CLOUD_SPIN) % 1;
   }
 
   setRadius(r) {
@@ -1117,6 +1179,7 @@ export class MapScene {
     ribbons.uViewport.value.set(Math.max(1, this.container.clientWidth), Math.max(1, this.container.clientHeight));
     ribbons.uFlow.value = clamp((performance.now() - this.flowStarted) / 1000, 0, FLOW_SECONDS) * FLOW_SPEED;
     this.updateDetails();
+    if (this.walking) this.stepSky();
     this.cullProps(this.view);
     const lens = this.lensFor();
     this.curve.uEmit.value = lens ? EMIT : 1;
