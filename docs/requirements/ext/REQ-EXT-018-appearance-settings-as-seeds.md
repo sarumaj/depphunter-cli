@@ -16,9 +16,10 @@ verification:
 ## Statement
 
 The extension **shall** pass the appearance settings `depphunter.style`,
-`theme`, `colorBy`, `heightScale`, `expandDepth` and `showStd` as `--ui-default
-key=value` seeds and **shall not** pass them as `--style`, `--theme`,
-`--color-by`, `--height-scale`, `--expand-depth` or `--show-std`.
+`glow`, `theme`, `colorBy`, `heightScale`, `expandDepth` and `showStd` as
+`--ui-default key=value` seeds and **shall not** pass them as `--style`,
+`--glow`, `--theme`, `--color-by`, `--height-scale`, `--expand-depth` or
+`--show-std`.
 
 ## Rationale
 
@@ -28,10 +29,10 @@ editor. A seed only decides how a repository that has never been saved opens.
 
 ## Acceptance criteria
 
-1. Settings `style=galaxy`, `theme=dark`, `colorBy=churn`, `heightScale=log`,
-   `expandDepth=2`, `showStd=true` produce six `--ui-default` arguments with
-   keys `style`, `theme`, `color_by`, `height_scale`, `expand_depth`, `show_std`
-   and none of the six flags.
+1. Settings `style=galaxy`, `glow=on`, `theme=dark`, `colorBy=churn`,
+   `heightScale=log`, `expandDepth=2`, `showStd=true` produce seven
+   `--ui-default` arguments with keys `style`, `glow`, `theme`, `color_by`,
+   `height_scale`, `expand_depth`, `show_std` and none of the seven flags.
 2. An editor with a theme set opens an unsaved repository in that theme.
 3. Save in the map changes the view for good: a restarted server shows the saved
    view although the editor setting differs.

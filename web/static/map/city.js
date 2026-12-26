@@ -1091,7 +1091,7 @@ export function* dressing(boxes, bendable, style = 'city') {
     for (const [r, opacity] of t.glow?.shells || []) {
       const glow = yield* add(glowShell(r, t.glow.at), t.glow.color, these, plantAt, null, {
         vertexColors: false, transparent: true, opacity,
-        blending: THREE.AdditiveBlending, depthWrite: false,
+        blending: THREE.AdditiveBlending, depthWrite: false, userData: { emits: true },
       });
       for (const mesh of glow.meshes) mesh.userData.glow = opacity;
     }
@@ -1115,7 +1115,7 @@ export function* dressing(boxes, bendable, style = 'city') {
     }
     for (const [shell, opacity] of a.glow?.shells || []) {
       const glow = yield* add(shell, a.glow.color, these, amenityAt, null, {
-        vertexColors: false, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false,
+        vertexColors: false, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false, userData: { emits: true },
       });
       for (const mesh of glow.meshes) Object.assign(mesh.userData, { glow: opacity, amenity: kind });
     }
@@ -1129,7 +1129,7 @@ export function* dressing(boxes, bendable, style = 'city') {
     for (const [r, opacity] of set.glow || GLOW) {
       const glow = yield* add(glowShell(r, set.glowAt), set.headNight, lamps, lampAt, null, {
         vertexColors: false, transparent: true, opacity,
-        blending: THREE.AdditiveBlending, depthWrite: false,
+        blending: THREE.AdditiveBlending, depthWrite: false, userData: { emits: true },
       });
       for (const mesh of glow.meshes) {
         Object.assign(mesh.userData, { glow: opacity, afterDark: !!set.afterDark });

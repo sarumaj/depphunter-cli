@@ -286,6 +286,7 @@ export class Flames {
       // own blade and the far half is what you are looking at when it does.
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
       opacity: geo === 'tongue' ? 1 : 0.8,
+      userData: { emits: true }, // a light, which blooms (lens.js)
     }));
     const tongues = new THREE.InstancedMesh(tongueGeometry(), lit('tongue'), want * (TONGUES + BED));
     const embers = new THREE.InstancedMesh(emberGeometry(), lit('ember'), want * EMBERS);

@@ -425,6 +425,36 @@ func TestStyleSettings(t *testing.T) {
 	}
 }
 
+// Verifies: REQ-MAP-071
+func TestGlowSettings(t *testing.T) {
+	root := t.TempDir()
+	config, err := load(t, []string{root}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.UI.Glow != "auto" {
+		t.Errorf("default glow %q, want auto", config.UI.Glow)
+	}
+	for _, glow := range []string{"auto", "on", "off"} {
+		config, err := load(t, []string{"--glow", glow, root}, nil, "")
+		if err != nil {
+			t.Fatalf("--glow %s: %v", glow, err)
+		}
+		if config.UI.Glow != glow {
+			t.Errorf("--glow %s reached the configuration as %q", glow, config.UI.Glow)
+		}
+	}
+	if config, err := load(t, []string{"--ui-default", "glow=off", root}, nil, ""); err != nil || config.UI.Glow != "off" {
+		t.Errorf("--ui-default glow=off: %q, %v", config.UI.Glow, err)
+	}
+	if _, err := load(t, []string{"--glow", "dazzle", root}, nil, ""); err == nil {
+		t.Error("an unknown glow was accepted")
+	}
+	if err := (UI{Theme: "auto", ColorBy: "language", HeightScale: "sqrt"}).Validate(); err != nil {
+		t.Errorf("an unset glow was rejected: %v", err)
+	}
+}
+
 // --embed relaxes what the server otherwise refuses outright - it lets another origin
 // put the map in a frame of its own - so it comes from the command line and nowhere
 // else. A config file or an environment variable that could turn it on would be a

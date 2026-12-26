@@ -286,6 +286,7 @@ depphunter --export html -o map.html  # write a self-contained map
 | `--color-by`        | `language`                | `language`, `size`, `commits`, `churn`, `age` or `authors`                                    |
 | `--height-scale`    | `sqrt`                    | `linear`, `sqrt` or `log`                                                                     |
 | `--style`           | `city`                    | presentation of the map: `city`, `circuit` or `galaxy`                                        |
+| `--glow`            | `auto`                    | the map's bloom and finishing pass: `auto`, `on` or `off`; see [Glow](#glow)                  |
 | `--show-std`        | `false`                   | include standard-library islands                                                              |
 | `--expand-depth`    | `0`                       | directory depth expanded initially; `0` picks one, `-1` expands all                           |
 | `--ui-default`      |                           | seed a view setting for a repository that has saved none: `key=value`, repeatable (see below) |
@@ -351,7 +352,7 @@ user-only until it is put on the list. A file passed with `--config` is trusted
 like the user configuration, and must exist.
 
 `--ui-default` accepts the keys `theme`, `color_by`, `height_scale`, `style`,
-`show_std`, `expand_depth`, `tool` and `path_filter`.
+`glow`, `show_std`, `expand_depth`, `tool` and `path_filter`.
 
 ```yaml
 # .depphunter.yaml
@@ -741,6 +742,7 @@ everything not set here.
 | `depphunter.explain`                                                           | `false`   | `--explain`         | Write the [resolution report](#the-resolution-report) to the output channel whenever the map is built.         |
 | **Appearance** (seeds: a repository that has saved a view of its own keeps it) |           |                     |                                                                                                                |
 | `depphunter.style`                                                             | `default` | `--ui-default`      | `city`, `circuit` or `galaxy`.                                                                                 |
+| `depphunter.glow`                                                              | `default` | `--ui-default`      | `auto`, `on` or `off`: the map's bloom and finishing pass.                                                     |
 | `depphunter.theme`                                                             | `default` | `--ui-default`      | `auto`, `light` or `dark`.                                                                                     |
 | `depphunter.colorBy`                                                           | `default` | `--ui-default`      | `language`, `size`, `commits`, `churn`, `age` or `authors`.                                                    |
 | `depphunter.heightScale`                                                       | `default` | `--ui-default`      | `linear`, `sqrt` or `log`.                                                                                     |
@@ -969,6 +971,31 @@ palette, the history overlays, hover and selection — are identical in all thre
 (packages take a tint matching the style),
 so a style alters the presentation and never the reading of the code. Nothing
 else differs either: the same layout, the same streets, the same walk.
+
+### Glow
+
+With WebGL, the map can go through a finishing pass on its way to the screen
+(`--glow`, or the **Glow** menu). What gives light - the galaxy's conduits and
+spires, lit windows at night, lamps and their glows, fires, the halos of the
+selection's arcs on a dark map - glows softly into what is around it, and
+nothing else does, however light its color. A dither of half a step keeps the
+sky's and the sea's gradients from banding, and the corners are darkened a
+little, by the same share in every channel. Nothing grades color: the data
+palette reaches the screen as it was painted. In walk mode, flying (the jet
+pack, a fall, the parachute) draws speed lines at the edges, redrawn twelve
+times a second, and blurs the edges along the way the walker goes while the
+middle stays sharp; with reduced motion asked for by the system, neither is
+drawn.
+
+| Glow   | What it does                                                                         |
+|--------|--------------------------------------------------------------------------------------|
+| `auto` | the pass, with the bloom left out of frames the dynamic resolution has drawn smaller |
+| `on`   | the pass and the bloom in every frame                                                |
+| `off`  | no pass: the scene is drawn straight to the screen                                   |
+
+The pass costs nothing while the map is at rest, since the map is drawn only
+when something changes. Screenshots and photographs are always taken with the
+bloom when the pass is on.
 
 A city building's type comes from its file's name and its proportions, so it
 is the same building on every run. Near the walker, or once the map is zoomed

@@ -31,7 +31,12 @@ type UI struct {
 	HeightScale string `yaml:"height_scale" mapstructure:"height_scale" json:"heightScale"` // linear | sqrt | log
 	// Style is what the map is dressed as (see web/static/map/city.js): the same layout
 	// drawn as a city, a printed circuit board or a galaxy.
-	Style   string `yaml:"style,omitempty" mapstructure:"style" json:"style"` // city | circuit | galaxy
+	Style string `yaml:"style,omitempty" mapstructure:"style" json:"style"` // city | circuit | galaxy
+	// Glow is the map's finishing pass (see web/static/map/lens.js): bloom around
+	// lights and a dither against banding, drawn when the GPU keeps up (auto).
+	//
+	// Implements: REQ-MAP-071
+	Glow    string `yaml:"glow,omitempty" mapstructure:"glow" json:"glow"` // auto | on | off
 	ShowStd bool   `yaml:"show_std" mapstructure:"show_std" json:"showStd"`
 	// Tool is what walk mode puts in the walker's hands (see web/static/walk/tools.js).
 	//
@@ -55,6 +60,12 @@ func (u UI) Validate() error {
 				return nil // the browser's default
 			}
 			return oneOf("style", u.Style, "city", "circuit", "galaxy")
+		}(),
+		func() error {
+			if u.Glow == "" {
+				return nil // the browser's default
+			}
+			return oneOf("glow", u.Glow, "auto", "on", "off")
 		}(),
 		func() error {
 			if u.Tool == "" {
@@ -196,7 +207,7 @@ func Default() Config {
 		MaxBytes:        1 << 30,
 		MaxSymbols:      1_000_000,
 		MaxTime:         5 * time.Minute,
-		UI:              UI{Theme: "auto", ColorBy: "language", HeightScale: "sqrt", Style: "city"},
+		UI:              UI{Theme: "auto", ColorBy: "language", HeightScale: "sqrt", Style: "city", Glow: "auto"},
 	}
 }
 
@@ -222,11 +233,12 @@ func RegisterFlags(flags *pflag.FlagSet) {
 	flags.String("color-by", d.UI.ColorBy, "building color: language, size, commits, churn, age, authors")
 	flags.String("height-scale", d.UI.HeightScale, "building height scale: linear, sqrt, log")
 	flags.String("style", d.UI.Style, "what the map is dressed as: city, circuit, galaxy")
+	flags.String("glow", d.UI.Glow, "the map's bloom and finishing pass: auto, on, off")
 	flags.Bool("show-std", d.UI.ShowStd, "show standard-library islands")
 	flags.Int("expand-depth", d.UI.ExpandDepth, "initially expanded directory depth (0 = auto, -1 = all)")
 	flags.StringArray("ui-default", nil,
 		"seed a view setting for a repository that has saved none: key=value, repeatable "+
-			"(theme, color_by, height_scale, style, show_std, expand_depth, tool, path_filter)")
+			"(theme, color_by, height_scale, style, glow, show_std, expand_depth, tool, path_filter)")
 	flags.Bool("watch", false, "re-analyze on file changes and update the browser live")
 	flags.Bool("no-cache", false, "do not read or write the analysis cache")
 	flags.Bool("no-history", false, "do not read git history")
@@ -274,7 +286,7 @@ var flagKeys = map[string]string{
 	"explain": "explain",
 	"lsp":     "lsp", "lsp-timeout": "lsp_timeout", "editor": "editor", "python": "python",
 	"theme": "ui.theme", "color-by": "ui.color_by", "height-scale": "ui.height_scale", "style": "ui.style",
-	"show-std": "ui.show_std", "expand-depth": "ui.expand_depth",
+	"glow": "ui.glow", "show-std": "ui.show_std", "expand-depth": "ui.expand_depth",
 }
 
 // Settings an int64 flag sets, by flag name. They are not bound like flagKeys:
@@ -304,7 +316,7 @@ var environmentKeys = map[string]string{
 	"explain": "EXPLAIN",
 	"vulns":   "VULNS", "links": "LINKS", "lsp": "LSP", "lsp_timeout": "LSP_TIMEOUT",
 	"editor": "EDITOR", "python": "PYTHON", "ui.theme": "THEME", "ui.color_by": "COLOR_BY", "ui.height_scale": "HEIGHT_SCALE", "ui.style": "STYLE",
-	"ui.show_std": "SHOW_STD", "ui.expand_depth": "EXPAND_DEPTH", "ui.tool": "TOOL",
+	"ui.glow": "GLOW", "ui.show_std": "SHOW_STD", "ui.expand_depth": "EXPAND_DEPTH", "ui.tool": "TOOL",
 }
 
 // Load builds the configuration from the parsed flags (see RegisterFlags), the
@@ -438,7 +450,7 @@ func setDefaults(v *viper.Viper, d Config) {
 		"lsp": d.LSP, "lsp_timeout": d.LSPTimeout,
 		"editor": d.Editor, "python": d.Python,
 		"ui.theme": d.UI.Theme, "ui.color_by": d.UI.ColorBy, "ui.height_scale": d.UI.HeightScale, "ui.style": d.UI.Style,
-		"ui.show_std": d.UI.ShowStd, "ui.expand_depth": d.UI.ExpandDepth, "ui.tool": d.UI.Tool,
+		"ui.glow": d.UI.Glow, "ui.show_std": d.UI.ShowStd, "ui.expand_depth": d.UI.ExpandDepth, "ui.tool": d.UI.Tool,
 		"ui.hide_languages": d.UI.HideLanguages, "ui.hide_islands": d.UI.HideIslands, "ui.path_filter": d.UI.PathFilter,
 	} {
 		v.SetDefault(key, value)
@@ -478,7 +490,7 @@ func uiDefaults(v *viper.Viper, pairs []string) error {
 				return fmt.Errorf("ui-default %s: %w", key, err)
 			}
 			v.SetDefault("ui."+key, depth)
-		case "theme", "color_by", "height_scale", "style", "tool", "path_filter":
+		case "theme", "color_by", "height_scale", "style", "glow", "tool", "path_filter":
 			v.SetDefault("ui."+key, value)
 		default:
 			return fmt.Errorf("ui-default %q: not a view setting a single value can seed", key)
