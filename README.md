@@ -42,7 +42,10 @@ browser.
   light and the others shaded, in brightness only, so a building keeps its
   color; the haze warms toward the sun, and the sky - its clouds laid on in
   flat tones of light and shade - is painted once on the way in rather than
-  worked out again in every frame.
+  worked out again in every frame. In the city style the sea mirrors the city,
+  rippling with the water and stronger the flatter it is looked across; it is
+  left out when **Glow** is off, and for the rest of a walk once the frame rate
+  has had to drop the resolution.
 
   Ten tools occupy slots `1` to `9` and `0`; `E` cycles through the primary
   tools, `Q` through the secondary ones, and holding `R` opens a wheel of all of

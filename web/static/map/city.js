@@ -412,17 +412,28 @@ export function makeSky(uniforms) {
  * Water with slow ripples: the planet's surface in walk mode, the sea around the
  * isometric map. Ripples fade to their mean where a pixel covers several of them.
  *
- * Implements: REQ-CITY-003, REQ-CITY-025, REQ-CITY-030, REQ-MAP-057
+ * `mirror`: the uniforms of the city's reflection (walk/mirror.js) - uMirror, the
+ * picture, uMirrorMatrix, where in it a point of the water looks, and uMirrorOn - for
+ * the planet's water in walk mode; the isometric sea has none.
+ *
+ * Implements: REQ-CITY-003, REQ-CITY-025, REQ-CITY-030, REQ-MAP-057, REQ-WALK-068
  */
-export function waterMaterial(uniforms) {
+export function waterMaterial(uniforms, mirror = null) {
   const mat = new THREE.MeshBasicMaterial();
+  if (mirror) mat.defines = { MIRROR: '' };
   mat.onBeforeCompile = shader => {
-    Object.assign(shader.uniforms, uniforms);
-    shader.vertexShader = 'varying vec3 vW;\n' + shader.vertexShader.replace('#include <project_vertex>',
-      '#include <project_vertex>\nvW = (modelMatrix * vec4(position, 1.0)).xyz;');
+    Object.assign(shader.uniforms, uniforms, mirror || {});
+    shader.vertexShader = 'varying vec3 vW;\nvarying vec3 vUp;\n' + shader.vertexShader.replace('#include <project_vertex>',
+      '#include <project_vertex>\nvW = (modelMatrix * vec4(position, 1.0)).xyz;\nvUp = normalize(mat3(modelMatrix) * normal);');
     shader.fragmentShader = NOISE_GLSL + `
       uniform float uTime, uNight, uStyle;
       varying vec3 vW;
+      varying vec3 vUp;
+      #ifdef MIRROR
+      uniform sampler2D uMirror;
+      uniform mat4 uMirrorMatrix;
+      uniform float uMirrorOn;
+      #endif
 
       const float BUS = 1.6;    // how far apart the backplane's tracks run
       const float TRACK = 0.05; // how wide one is, in lanes
@@ -570,9 +581,27 @@ export function waterMaterial(uniforms) {
         sparkle = mix(sparkle, 0.5, smoothstep(0.3, 1.0, fwidth(w.x * 24.0)));
         diffuseColor.rgb += smoothstep(0.64, 0.86, r) * smoothstep(0.54, 0.86, sparkle)
           * mix(0.34, 0.1, uNight);
+        #ifdef MIRROR
+        // The city in the water (walk/mirror.js): looked up where this point of the
+        // water sees its reflection, shaken by the same swell and chop, and seen more
+        // the flatter the water is looked across (Fresnel). The crests' sparkle stays
+        // on top of it.
+        // Implements: REQ-WALK-068
+        vec4 m = uMirrorMatrix * vec4(vW, 1.0);
+        if (uMirrorOn > 0.5 && m.w > 0.0) {
+          vec2 at = m.xy / m.w * 0.5 + 0.5 + (vec2(swell, chop) - 0.5) * 0.03;
+          vec3 seen = texture2D(uMirror, at).rgb;
+          float facing = max(dot(normalize(cameraPosition - vW), normalize(vUp)), 0.0);
+          float fresnel = 0.06 + 0.7 * pow(1.0 - facing, 4.0);
+          // Faded out toward the picture's edges, which would otherwise be stretched
+          // over whatever the ripples or the planet's curve push past them.
+          vec2 inside = smoothstep(0.0, 0.06, at) * smoothstep(1.0, 0.94, at);
+          diffuseColor.rgb = mix(diffuseColor.rgb, seen, fresnel * (0.55 + 0.45 * r) * inside.x * inside.y);
+        }
+        #endif
       }`);
   };
-  mat.customProgramCacheKey = () => 'water';
+  mat.customProgramCacheKey = () => (mirror ? 'water-mirror' : 'water');
   return mat;
 }
 
