@@ -14,6 +14,7 @@ import (
 
 	"github.com/sarumaj/depphunter-cli/internal/app"
 	"github.com/sarumaj/depphunter-cli/internal/config"
+	"github.com/sarumaj/depphunter-cli/internal/console"
 	"github.com/sarumaj/depphunter-cli/internal/findings"
 	"github.com/sarumaj/depphunter-cli/internal/graph"
 	"github.com/sarumaj/depphunter-cli/internal/latest"
@@ -50,6 +51,28 @@ func logOutput(settings config.Config) io.Writer {
 	return os.Stdout
 }
 
+// interactive is the log's writer for a person at a terminal (internal/console): the
+// log in color on standard output, and a status line on standard error while the
+// analysis runs, where that is a terminal too. It is nil - and the log is left
+// exactly as it is written - unless the log goes to standard output and that is a
+// terminal, with neither NO_COLOR, TERM=dumb nor CI set; an export written to
+// standard output puts the log on standard error and leaves it plain too.
+//
+// Implements: REQ-CLI-013
+func interactive(output io.Writer) *console.Console {
+	if output != io.Writer(os.Stdout) || !console.Interactive(os.Stdout, os.LookupEnv, isTerminal) {
+		return nil
+	}
+	var status io.Writer
+	if isTerminal(os.Stderr) {
+		status = os.Stderr
+	}
+	return console.New(os.Stdout, status, log.Prefix(), console.Width(os.Stderr))
+}
+
+// isTerminal is console.IsTerminal; tests stand a pipe or a terminal in for it.
+var isTerminal = console.IsTerminal
+
 // newCommand is the depphunter command: flags are declared by the config package,
 // which layers them over the config files and environment (viper).
 //
@@ -82,8 +105,15 @@ variables, and flags.`,
 			if err != nil {
 				return err
 			}
-			log.SetOutput(logOutput(settings))
-			return app.Run(command.Context(), settings)
+			output := logOutput(settings)
+			log.SetOutput(output)
+			var tracker app.Tracker
+			if pretty := interactive(output); pretty != nil {
+				log.SetOutput(pretty)
+				defer log.SetOutput(output)
+				tracker = pretty
+			}
+			return app.Run(command.Context(), settings, tracker)
 		},
 	}
 	command.SetVersionTemplate("depphunter {{.Version}}\n")

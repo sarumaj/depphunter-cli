@@ -252,3 +252,58 @@ func TestEditedBySizeOrTime(t *testing.T) {
 		t.Errorf("edited %v, want [b c]", got)
 	}
 }
+
+// tracking records what a Tracker is asked to do, and what the log says meanwhile.
+type tracking struct {
+	events *[]string
+	log    *bytes.Buffer
+}
+
+func (k tracking) Track(describe func() string) func() {
+	*k.events = append(*k.events, "track")
+	return func() {
+		if strings.Contains(k.log.String(), "analyzed ") {
+			*k.events = append(*k.events, "summary before the stop")
+		}
+		*k.events = append(*k.events, "stop: "+describe())
+	}
+}
+
+// The first analysis is tracked while it runs and no longer: the status line is gone
+// before the summary is logged, it was told the files read, and a re-analysis is not
+// tracked.
+//
+// Verifies: REQ-CLI-013
+func TestFirstAnalysisTracked(t *testing.T) {
+	r := newReanalyzing(t)
+	var events []string
+	var logged bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(writer)
+	r.a.run = func(ctx context.Context, root string, options analyze.Options) (*graph.Graph, analyze.Stats, error) {
+		if options.Progress == nil {
+			t.Error("the first analysis was given no progress to keep")
+		}
+		return analyze.Run(ctx, root, options)
+	}
+	if _, err := r.a.tracked(context.Background(), tracking{events: &events, log: &logged}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0] != "track" || !strings.HasPrefix(events[1], "stop: linking") {
+		t.Errorf("tracker events %q", events)
+	}
+	if !strings.Contains(logged.String(), "analyzed ") {
+		t.Errorf("no summary logged: %q", logged.String())
+	}
+	r.a.run = func(ctx context.Context, root string, options analyze.Options) (*graph.Graph, analyze.Stats, error) {
+		if options.Progress != nil {
+			t.Error("a re-analysis keeps the first analysis's progress")
+		}
+		return analyze.Run(ctx, root, options)
+	}
+	r.run()
+	if len(events) != 2 {
+		t.Errorf("a re-analysis was tracked: %q", events)
+	}
+}

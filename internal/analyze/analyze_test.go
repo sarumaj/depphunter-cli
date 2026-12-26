@@ -98,6 +98,34 @@ func TestNilCache(t *testing.T) {
 	}
 }
 
+// A run tells its Progress how far it has got: every claimed file read, and the
+// phase it ended in. A nil Progress is fine.
+//
+// Verifies: REQ-CLI-013
+func TestProgress(t *testing.T) {
+	root := t.TempDir()
+	writeProject(t, root, map[string]string{"a.go": "package a\n", "b/b.go": "package b\n", "c.go": "package c\n"})
+	progress := &Progress{}
+	if progress.Phase() != Scanning {
+		t.Errorf("a run not started is in phase %d", progress.Phase())
+	}
+	_, stats, err := Run(context.Background(), root, Options{Plugins: []lang.Plugin{golang.Plugin{}}, Progress: progress})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, claimed := progress.Files()
+	if read != 3 || claimed != 3 || int(read) != stats.Parsed+stats.Cached {
+		t.Errorf("progress read %d of %d, stats %+v", read, claimed, stats)
+	}
+	if progress.Phase() != Linking {
+		t.Errorf("a finished run is in phase %d", progress.Phase())
+	}
+	var none *Progress
+	if r, c := none.Files(); r != 0 || c != 0 || none.Phase() != Scanning {
+		t.Error("a nil Progress reports something")
+	}
+}
+
 // fakePlugin resolves each import to the target its spec names, so the builder can be
 // asked what it does with versions without going through a real ecosystem.
 type fakePlugin struct{ targets map[string]lang.Target }

@@ -18,6 +18,7 @@ import (
 	"github.com/sarumaj/depphunter-cli/internal/auth"
 	"github.com/sarumaj/depphunter-cli/internal/cache"
 	"github.com/sarumaj/depphunter-cli/internal/config"
+	"github.com/sarumaj/depphunter-cli/internal/console"
 	"github.com/sarumaj/depphunter-cli/internal/graph"
 	"github.com/sarumaj/depphunter-cli/internal/guard"
 	"github.com/sarumaj/depphunter-cli/internal/index"
@@ -73,15 +74,22 @@ type app struct {
 	run func(context.Context, string, analyze.Options) (*graph.Graph, analyze.Stats, error)
 }
 
+// Tracker shows how far the first analysis has got while it runs (console.Console):
+// Track is handed what to say and returns what takes it off the screen again.
+type Tracker interface {
+	Track(describe func() string) (stop func())
+}
+
 // Run analyzes settings.Root once, and then writes the export --export asked for, or
 // serves the map until ctx is canceled. The log's output is the caller's to choose
-// before calling Run.
-func Run(ctx context.Context, settings config.Config) error {
+// before calling Run, and so is tracker, which shows the first analysis's progress;
+// nil shows none.
+func Run(ctx context.Context, settings config.Config, tracker Tracker) error {
 	a := newApp(settings)
 	warnBroad(settings.Root)
 	a.wireIndexes()
 	a.options.Trace = a.newReport()
-	g, err := a.analyze(ctx)
+	g, err := a.tracked(ctx, tracker)
 	if err != nil {
 		return err
 	}
@@ -198,6 +206,40 @@ func (a *app) analyze(ctx context.Context) (*graph.Graph, error) {
 		log.Printf("cache not saved: %v", err)
 	}
 	return g, nil
+}
+
+// tracked is analyze, with tracker showing how far it has got while it runs.
+//
+// Implements: REQ-CLI-013
+func (a *app) tracked(ctx context.Context, tracker Tracker) (*graph.Graph, error) {
+	if tracker == nil {
+		return a.analyze(ctx)
+	}
+	progress := &analyze.Progress{}
+	a.options.Progress = progress
+	// The analysis alone is tracked: the status line is gone before its summary is
+	// logged. A --watch re-analysis runs with the same options and is not shown.
+	run := a.run
+	a.run = func(ctx context.Context, root string, options analyze.Options) (*graph.Graph, analyze.Stats, error) {
+		stop := tracker.Track(func() string { return describe(progress) })
+		defer stop()
+		return run(ctx, root, options)
+	}
+	defer func() { a.run, a.options.Progress = run, nil }()
+	return a.analyze(ctx)
+}
+
+// describe says how far a run has got, for the status line.
+func describe(p *analyze.Progress) string {
+	switch p.Phase() {
+	case analyze.Reading:
+		read, claimed := p.Files()
+		return fmt.Sprintf("reading %s of %s files", console.Count(read), console.Count(claimed))
+	case analyze.Linking:
+		return "linking the graph"
+	default:
+		return "listing files"
+	}
 }
 
 // warnBroad warns when root is a home directory or a file system's root: depphunter
