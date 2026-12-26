@@ -4,6 +4,7 @@
 // box's own color.
 
 import { looksGLSL } from './buildings.js';
+import { SUN } from './haze.js';
 
 export const NOISE_GLSL = `
 float hash12(vec2 p) {
@@ -121,6 +122,8 @@ flat varying float vFade;
 flat varying vec2 vSeed;
 
 const float FADE = 0.72; // how far a dimmed box is blended towards its plain color
+const vec3 SUN = vec3(${SUN.x.toFixed(4)}, ${SUN.y.toFixed(4)}, ${SUN.z.toFixed(4)}); // haze.js
+vec3 sunlit(vec3 c, vec3 n, float kind);
 
 vec3 cityTexture(vec3 base);
 
@@ -1049,8 +1052,33 @@ vec3 retaining(vec3 base, vec2 p, float mixBase) {
 // fainter, so the focus stands out without the city losing its texture.
 // Implements: REQ-CITY-005
 vec3 cityColor(vec3 base) {
+  vec3 n = normalize(vObjN);
+  // In walk mode a wall is lit by the sun (sunlit) instead of by the shade its face
+  // carries in the vertex colors, which comes off before the wall is painted.
+  bool banded = uBend > 0.5 && abs(n.y) <= 0.5;
+  if (banded) base /= abs(n.x) > 0.5 ? 0.62 : 0.78;
   vec3 c = cityTexture(base);
-  return vFade > 0.5 ? mix(c, base, FADE) : c;
+  c = vFade > 0.5 ? mix(c, base, FADE) : c;
+  return banded ? sunlit(c, n, floor(vKind + 0.5)) : c;
+}
+
+/**
+ * Walk mode's light on a wall (cityColor, which calls it for walls in walk mode alone):
+ * two bands, a sunlit side and a shaded one with a soft step between them, where the
+ * isometric map gives each face of a box a fixed shade.
+ * It multiplies the brightness alone - every channel by the same share - so a data
+ * color keeps its hue in the shade as in the sun; only the ground's own surfaces
+ * (land, streets, terraces, which carry no data) take a cool tint in their shade, as
+ * shade under a blue sky has. Roofs and the isometric map are left as they were. At
+ * night the moon makes the bands closer.
+ *
+ * Implements: REQ-WALK-066
+ */
+vec3 sunlit(vec3 c, vec3 n, float kind) {
+  float lit = smoothstep(-0.14, 0.14, dot(n.xz, normalize(SUN.xz)));
+  vec3 banded = c * mix(mix(0.56, 0.74, uNight), mix(0.95, 0.84, uNight), lit);
+  if (kind < 1.5 || kind > 5.5) banded = mix(banded, banded * vec3(0.84, 0.9, 1.1), (1.0 - lit) * 0.7 * (1.0 - uNight));
+  return banded;
 }
 
 // Which surface a fragment is on is the same question in every style - a shore, the
@@ -1085,8 +1113,9 @@ vec3 cityTexture(vec3 base) {
   bool sideX = abs(n.x) > 0.5;
   float u = sideX ? lp.z * sign(n.x) : -lp.x * sign(n.z);
   float faceW = sideX ? sz.z : sz.x;
-  // Keep the per-face shade the flat colors carry.
-  float shade = sideX ? 0.62 : 0.78;
+  // Keep the per-face shade the flat colors carry; in walk mode the sun gives it
+  // instead (cityColor), and these walls are painted unshaded.
+  float shade = uBend > 0.5 ? 0.7 : sideX ? 0.62 : 0.78;
   vec2 wall = vec2(u, lp.y);
   vec3 c;
   if (k < 0.5) {

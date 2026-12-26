@@ -38,7 +38,11 @@ browser.
   `WASD` moves, the mouse looks and `Space` jumps. The walker holds a tool,
   drawn in the hands at the end of an arm; using it on a building selects the
   module, draws its dependency trails and marks it with a beacon for the rest
-  of the session.
+  of the session. The street is lit from the sun's side: walls facing it are
+  light and the others shaded, in brightness only, so a building keeps its
+  color; the haze warms toward the sun, and the sky - its clouds laid on in
+  flat tones of light and shade - is painted once on the way in rather than
+  worked out again in every frame.
 
   Ten tools occupy slots `1` to `9` and `0`; `E` cycles through the primary
   tools, `Q` through the secondary ones, and holding `R` opens a wheel of all of

@@ -135,27 +135,18 @@ export function setRoads(u, boxes) {
 // ------------------------------------------------------------------ sky and water
 
 /**
- * A sky dome drawn behind everything; it follows the camera.
+ * The sky as GLSL: skyBase(d), what a direction shows without the stars and the sun's
+ * disc, and skyDetail(d, base), which adds them; skyUv(d), where on an
+ * equirectangular picture a direction lies. skyBase is skyStill, what does not move
+ * with the wind, under skyClouds, which does. With PAINTED defined, the clouds' light
+ * is laid on in flat tones. Shared by the dome (makeSky) and the baked sky (walk/skybake.js).
  *
- * Implements: REQ-CITY-030, REQ-MAP-057
+ * Implements: REQ-CITY-030, REQ-MAP-057, REQ-WALK-067
  */
-export function makeSky(uniforms) {
-  const mat = new THREE.ShaderMaterial({
-    uniforms: { ...uniforms, uTop: { value: new THREE.Color() }, uHorizon: { value: new THREE.Color() }, uCloud: { value: new THREE.Vector2() } },
-    side: THREE.BackSide,
-    depthWrite: false,
-    vertexShader: `
-      varying vec3 vDir;
-      void main() {
-        vDir = position;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        gl_Position.z = gl_Position.w; // on the far plane
-      }`,
-    fragmentShader: NOISE_GLSL + `
+export const SKY_GLSL = NOISE_GLSL + `
       uniform vec3 uTop, uHorizon;
       uniform vec2 uCloud;
       uniform float uNight, uTime, uStyle;
-      varying vec3 vDir;
 
       // The plane of the galaxy: a great circle the band of light lies along.
       const vec3 GALACTIC = vec3(0.4, 0.31, -0.86);
@@ -225,7 +216,7 @@ export function makeSky(uniforms) {
       // Deep space: the band of the galaxy with the dark lanes across it, two nebulae
       // drifting behind that, and three layers of stars - dense and faint, sparse and
       // bright, and a few near enough to have a halo around them.
-      vec3 space(vec3 d) {
+      vec3 spaceBase(vec3 d) {
         vec3 col = mix(vec3(0.02, 0.017, 0.05), vec3(0.006, 0.006, 0.022), pow(max(d.y, 0.0), 0.6));
 
         // The band. Away from its plane there is almost nothing; along it, the light
@@ -251,70 +242,110 @@ export function makeSky(uniforms) {
         // The scales are chosen so a cell is several pixels across at a normal field
         // of view: finer than that and every star is smaller than a pixel, which is
         // how the dense layer ended up a dim gray haze with wedges cut out of it.
-        col += stars(d, 85.0, 0.87, 0.17, 0.0) * (0.5 + 1.0 * along);
-        col += stars(d, 38.0, 0.955, 0.13, 0.0) * 1.5;
-        col += stars(d, 15.0, 0.982, 0.075, 0.25) * 2.2;
         return col;
       }
 
-      void main() {
-        vec3 d = normalize(vDir);
+      // The stars in front of it, apart from the rest of the sky: they are finer than
+      // a baked sky's texels (skybake.js), and so drawn live over it.
+      vec3 spaceStars(vec3 d) {
+        float band = dot(d, normalize(GALACTIC));
+        float along = exp(-band * band * 14.0);
+        return stars(d, 85.0, 0.87, 0.17, 0.0) * (0.5 + 1.0 * along)
+          + stars(d, 38.0, 0.955, 0.13, 0.0) * 1.5
+          + stars(d, 15.0, 0.982, 0.075, 0.25) * 2.2;
+      }
+
+
+      // The sky without its clouds and without what is finer than a baked sky's texels:
+      // the gradient, the glow round the sun, the galaxy's band and nebulae. It does not
+      // move with the wind.
+      vec3 skyStill(vec3 d) {
         float up = max(d.y, 0.0);
-        if (uStyle > 1.5) {
-          gl_FragColor = vec4(space(d), 1.0);
-          #include <colorspace_fragment>
-          return;
-        }
+        if (uStyle > 1.5) return spaceBase(d);
         if (uStyle > 0.5) {
           // A workbench: even, dim light from everywhere, nothing overhead to look at.
-          vec3 lab = mix(uHorizon, uTop, pow(up, 0.8)) * (0.95 + 0.05 * vnoise(d.xz * 5.0));
-          gl_FragColor = vec4(lab, 1.0);
-          #include <colorspace_fragment>
-          return;
+          return mix(uHorizon, uTop, pow(up, 0.8)) * (0.95 + 0.05 * vnoise(d.xz * 5.0));
         }
         // The city's sky. By day it is air lit from one side: deepest straight up,
         // paler and hazier towards the horizon, where the eye looks through more of it,
-        // warmer round the sun and a little deeper across the sky from it. Two layers
-        // of cloud drift across it with the wind (uCloud, walk.js): cumulus low down,
-        // lit on the side facing the sun and gray-blue in their own shadow, with a
-        // bright rim where the sun is behind one, and cirrus high up, thin streaks
-        // combed out along one way. By night the same clouds are dark against the
-        // stars.
+        // warmer round the sun and a little deeper across the sky from it.
         // Implements: REQ-CITY-030
         vec3 sd = normalize(vec3(-0.45, mix(0.42, 0.55, uNight), -0.78));
         float a = dot(d, sd), toSun = max(a, 0.0), day = 1.0 - uNight;
-        float shade = 0.0; // how much cloud is in front of the sun's disc
         vec3 col = mix(uHorizon, uTop, pow(up, 0.42));
         col *= 1.0 + 0.07 * a * day;
         col = mix(col, vec3(0.88, 0.92, 0.97), exp(-up * 8.0) * 0.5 * day);
         col += vec3(1.0, 0.78, 0.5) * pow(toSun, 5.0) * (0.16 - 0.08 * up) * day;
+        return col;
+      }
+
+      // The city's clouds, as a layer over skyStill: what they add in rgb, already
+      // weighed by how much they cover, and that cover in alpha. Two layers drift across
+      // the sky with the wind (uCloud, walk.js): cumulus low down, lit on the side
+      // facing the sun and gray-blue in their own shadow, with a bright rim where the
+      // sun is behind one, and cirrus high up, thin streaks combed out along one way.
+      // By night the same clouds are dark against the stars. Painted (PAINTED, once:
+      // skybake.js), their light is laid on in four flat tones, without the rim, which
+      // would drift away from the sun with them.
+      vec4 skyClouds(vec3 d) {
+        if (uStyle > 0.5 || d.y <= 0.0) return vec4(0.0);
+        vec3 sd = normalize(vec3(-0.45, mix(0.42, 0.55, uNight), -0.78));
+        float toSun = max(dot(d, sd), 0.0), day = 1.0 - uNight;
+        // Cumulus, on a layer the view is projected up onto, so they shrink and
+        // crowd towards the horizon as clouds overhead do.
+        vec2 p = d.xz / (d.y + 0.1) * 1.7 + uCloud;
+        vec2 q = p + (vec2(vnoise(p * 0.4), vnoise(p * 0.4 + 5.2)) - 0.5) * 0.45;
+        // Billows: the broad shape, its edge broken up finer.
+        float dense = fbm(q) + 0.16 * (vnoise(q * 7.0) - 0.5);
+        float cover = smoothstep(0.52, 0.6, dense) * smoothstep(0.0, 0.2, d.y);
+        // Lit where there is less cloud between it and the sun than in it.
+        float behind = fbm(q + normalize(sd.xz) * 0.14);
+        float lit = clamp(0.5 + (dense - behind) * 5.5, 0.0, 1.0);
+        vec3 cloud;
+        #ifdef PAINTED
+        // Four flat tones with a soft edge between each, as a brush lays them on.
+        float tone = min(lit * 3.0, 2.999);
+        lit = (floor(tone) + smoothstep(0.38, 0.62, fract(tone))) / 3.0;
+        cloud = mix(vec3(0.56, 0.62, 0.73), vec3(1.0, 0.985, 0.95), lit);
+        cloud *= 0.9 + 0.1 * smoothstep(0.52, 0.75, dense); // thicker is brighter on top
+        #else
+        cloud = mix(vec3(0.56, 0.62, 0.73), vec3(1.0, 0.985, 0.95), lit);
+        cloud *= 0.9 + 0.1 * smoothstep(0.52, 0.75, dense);
+        cloud += vec3(1.0, 0.88, 0.66) * (1.0 - smoothstep(0.52, 0.62, dense)) * pow(toSun, 8.0) * 1.1;
+        #endif
+        cloud = mix(cloud, vec3(0.05, 0.06, 0.08) * (0.75 + 0.5 * lit), uNight);
+        // Cirrus, higher and so flatter, combed out along one way. The streaks are
+        // bent before they are combed, and combed no more than three to one: noise
+        // squeezed harder than that shows the square grid it is made on, as straight
+        // pale bands across the sky.
+        vec2 c = d.xz / (d.y + 0.35) * 0.7 + uCloud * 0.6;
+        c += (vec2(vnoise(c * 0.35 + 3.1), vnoise(c * 0.35 + 8.7)) - 0.5) * 1.6;
+        c = vec2(c.x * 0.8 - c.y * 0.6, c.x * 0.6 + c.y * 0.8) * vec2(0.9, 2.6);
+        float cirrus = smoothstep(0.58, 0.86, fbm(c)) * smoothstep(0.08, 0.45, d.y) * 0.3 * day;
+        // mix(mix(sky, white, cirrus), cloud, k) as one layer over the sky.
+        float k = cover * mix(0.96, 0.6, uNight);
+        return vec4(vec3(0.97, 0.98, 1.0) * cirrus * (1.0 - k) + cloud * k, 1.0 - (1.0 - cirrus) * (1.0 - k));
+      }
+
+      // The whole of the sky's base, worked out live: the clouds laid over the still sky,
+      // with in alpha how much they cover, which the stars and the sun's disc are
+      // dimmed by (skyDetail).
+      vec4 skyBase(vec3 d) {
+        vec4 clouds = skyClouds(d);
+        return vec4(skyStill(d) * (1.0 - clouds.a) + clouds.rgb, clouds.a);
+      }
+
+      // What is drawn over the sky's base live, however it was made: the stars and the
+      // sun's disc, sharper than any texel.
+      vec3 skyDetail(vec3 d, vec4 base) {
+        vec3 col = base.rgb;
+        if (uStyle > 1.5) return col + spaceStars(d);
+        if (uStyle > 0.5) return col;
+        vec3 sd = normalize(vec3(-0.45, mix(0.42, 0.55, uNight), -0.78));
+        float a = dot(d, sd), toSun = max(a, 0.0), day = 1.0 - uNight;
+        float shade = base.a;
         if (d.y > 0.0) {
-          // Cumulus, on a layer the view is projected up onto, so they shrink and
-          // crowd towards the horizon as clouds overhead do.
-          vec2 p = d.xz / (d.y + 0.1) * 1.7 + uCloud;
-          vec2 q = p + (vec2(vnoise(p * 0.4), vnoise(p * 0.4 + 5.2)) - 0.5) * 0.45;
-          // Billows: the broad shape, its edge broken up finer.
-          float dense = fbm(q) + 0.16 * (vnoise(q * 7.0) - 0.5);
-          float cover = smoothstep(0.52, 0.6, dense) * smoothstep(0.0, 0.2, d.y);
-          // Lit where there is less cloud between it and the sun than in it.
-          float behind = fbm(q + normalize(sd.xz) * 0.14);
-          float lit = clamp(0.5 + (dense - behind) * 5.5, 0.0, 1.0);
-          vec3 cloud = mix(vec3(0.56, 0.62, 0.73), vec3(1.0, 0.985, 0.95), lit);
-          cloud *= 0.9 + 0.1 * smoothstep(0.52, 0.75, dense); // thicker is brighter on top
-          cloud += vec3(1.0, 0.88, 0.66) * (1.0 - smoothstep(0.52, 0.62, dense)) * pow(toSun, 8.0) * 1.1;
-          cloud = mix(cloud, vec3(0.05, 0.06, 0.08) * (0.75 + 0.5 * lit), uNight);
-          // Cirrus, higher and so flatter, combed out along one way. The streaks are
-          // bent before they are combed, and combed no more than three to one: noise
-          // squeezed harder than that shows the square grid it is made on, as straight
-          // pale bands across the sky.
-          vec2 c = d.xz / (d.y + 0.35) * 0.7 + uCloud * 0.6;
-          c += (vec2(vnoise(c * 0.35 + 3.1), vnoise(c * 0.35 + 8.7)) - 0.5) * 1.6;
-          c = vec2(c.x * 0.8 - c.y * 0.6, c.x * 0.6 + c.y * 0.8) * vec2(0.9, 2.6);
-          float cirrus = smoothstep(0.58, 0.86, fbm(c)) * smoothstep(0.08, 0.45, d.y) * 0.3 * day;
-          col = mix(col, vec3(0.97, 0.98, 1.0), cirrus);
-          col = mix(col, cloud, cover * mix(0.96, 0.6, uNight));
-          shade = cover;
-          float star = step(0.998, hash13(floor(d * 420.0))) * uNight * (1.0 - cover) * smoothstep(0.04, 0.3, d.y);
+          float star = step(0.998, hash13(floor(d * 420.0))) * uNight * (1.0 - shade) * smoothstep(0.04, 0.3, d.y);
           col += star * (0.4 + 0.6 * hash13(floor(d * 420.0) + 7.0));
         }
         vec3 light = mix(vec3(1.0, 0.92, 0.75), vec3(0.75, 0.78, 0.85), uNight);
@@ -322,7 +353,52 @@ export function makeSky(uniforms) {
         // brighter patch of it.
         col += light * (smoothstep(0.9986, 0.9991, a) * (1.0 - 0.8 * shade)
           + pow(toSun, 48.0) * mix(0.4, 0.06, uNight) + pow(toSun, 600.0) * 0.6 * day);
-        gl_FragColor = vec4(col, 1.0);
+        return col;
+      }
+
+      vec2 skyUv(vec3 d) {
+        return vec2(atan(d.x, -d.z) / 6.2831853 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.1415927 + 0.5);
+      }
+`;
+
+/**
+ * A sky dome drawn behind everything; it follows the camera.
+ *
+ * Implements: REQ-CITY-030, REQ-MAP-057
+ */
+export function makeSky(uniforms) {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      ...uniforms, uTop: { value: new THREE.Color() }, uHorizon: { value: new THREE.Color() }, uCloud: { value: new THREE.Vector2() },
+      uBaked: { value: null }, // the sky's base painted once (skybake.js), with BAKED defined
+      uSpin: { value: 0 },     // how far round the wind has turned the painted clouds
+    },
+    side: THREE.BackSide,
+    depthWrite: false,
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_Position.z = gl_Position.w; // on the far plane
+      }`,
+    fragmentShader: SKY_GLSL + `
+      uniform sampler2D uBaked;
+      uniform float uSpin;
+      varying vec3 vDir;
+      void main() {
+        vec3 d = normalize(vDir);
+      #ifdef BAKED
+        // Two texels looked up (skybake.js): the still sky from the lower half of the
+        // painting, and the clouds from the upper half, turned as far round as the wind
+        // has blown them.
+        vec2 uv = skyUv(d);
+        vec4 clouds = texture2D(uBaked, vec2(uv.x + uSpin, 0.5 + uv.y * 0.5));
+        vec4 base = vec4(texture2D(uBaked, vec2(uv.x, uv.y * 0.5)).rgb * (1.0 - clouds.a) + clouds.rgb, clouds.a);
+      #else
+        vec4 base = skyBase(d);
+      #endif
+        gl_FragColor = vec4(skyDetail(d, base), 1.0);
         #include <colorspace_fragment>
       }`,
   });
