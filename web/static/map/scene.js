@@ -19,11 +19,19 @@ import { cull } from './lod.js';
 import { Resolution } from './resolution.js';
 import { kindCode, makeSky, waterMaterial, dressing, setNight, roadUniforms, setRoads } from './city.js';
 import { CITY_VERT_HEAD, CITY_VERT_BODY, CITY_FRAG_HEAD, CITY_FRAG_BODY } from './cityglsl.js';
+import { FLOW_SECONDS, arcCurve, arcWidth, ribbonGeometry, ribbonMaterial, ribbonUniforms } from './ribbons.js';
+import { HOVERED_PX, SELECTED_PX, inkMaterial, inkMesh } from './ink.js';
+import { reducedMotion } from '../walk/walkbase.js';
 
 const ISO_POLAR = Math.acos(1 / Math.sqrt(3)); // true isometric elevation (35.26°)
 
 // The styles, as the shaders number them (city.js cityTexture).
 const STYLE_CODES = { city: 0, circuit: 1, galaxy: 2 };
+// How the camera glides to a new view (glide): the share of what is left of the way
+// that is still left after a second - so most of it is gone within a quarter of a
+// second whatever the frame rate - and the longest a glide may take, shorter where
+// every frame is drawn on the CPU (flat.js).
+const GLIDE_RATE = 16, GLIDE_MS = 450, GLIDE_FLAT_MS = 200;
 // The live view on the back of the camera tool, in pixels. Small on purpose: it is a
 // screen a centimeter across in the walker's hands, and it costs a second pass over
 // the world every time it is drawn.
@@ -106,6 +114,8 @@ export class MapScene {
       this.clampView();
       this.requestRender();
     });
+    // A hand on the map takes over from a glide under way.
+    this.controls.addEventListener('start', () => { this.glideTo = null; });
 
     this.unitBox = shadedBox();
     // Unlit: the top face shows exactly the encoded color; fixed per-face shading
@@ -136,7 +146,13 @@ export class MapScene {
     this.scene.add(this.planet, this.sky, this.sea, this.details.group);
     this.edgeGroup = new THREE.Group();
     this.scene.add(this.edgeGroup);
+    // What the ribbons (ribbons.js) and the ink line (ink.js) read per frame.
+    this.ribbonUniforms = { ...ribbonUniforms(), uCenter: this.curve.uCenter, uRadius: this.curve.uRadius, uBend: this.curve.uBend };
+    this.flowStarted = -Infinity; // when the arcs last started to flow (setArcs)
+    this.ink = null;
+    this.inked = [null, null];
     this.outline = null;
+    this.glideTo = null; // the view the camera is gliding to (glide)
     this.raycaster = new THREE.Raycaster();
     this.onRender = null;
 
@@ -173,6 +189,14 @@ export class MapScene {
     this.undressed = null;
     this.dropProps();
     lost.dispose();
+    // The ink line is a shader's (setInk).
+    if (this.ink) {
+      this.scene.remove(this.ink);
+      this.ink.geometry.dispose();
+      this.ink.material.dispose();
+      this.ink.dispose();
+      this.ink = null;
+    }
     // The arcs are stroked rather than modeled there (setArcs).
     if (this.arcs) this.setArcs(this.arcs);
     this.resize();
@@ -211,6 +235,7 @@ export class MapScene {
         if (this.resolution.scale < 1) this.sharpen = setTimeout(() => { this.resolution.rest(); this.requestRender(true); }, SHARPEN);
       }
       this.moving = false;
+      if (this.glideTo) this.stepGlide(performance.now());
       this.renderNow();
       this.drawn = performance.now();
       this.onRender?.();
@@ -238,6 +263,8 @@ export class MapScene {
     this.sky.material.uniforms.uHorizon.value.set(colors.sky);
     const night = new THREE.Color(colors.skyTop).getHSL({}).l < 0.15;
     this.curve.uNight.value = night ? 1 : 0;
+    // The arcs' halos glow over a dark map and are painted over a light one.
+    this.ribbonUniforms.uGlow.value = new THREE.Color(colors.water).getHSL({}).l < 0.3 || night ? 1 : 0;
     if (this.props) setNight(this.props, night);
     if (this.walking) this.scene.fog.color.set(colors.sky);
     this.requestRender();
@@ -344,6 +371,7 @@ export class MapScene {
     this.setBackground(this.colors);
     this.showGround();
     if (this.outlined) this.setOutline(...this.outlined);
+    if (this.inkColor) this.setInk(...this.inked, this.inkColor);
   }
 
   /**
@@ -749,42 +777,180 @@ export class MapScene {
     this.requestRender();
   }
 
-  /** arcs: [{from: box, to: box, color, count}] - drawn as raised curves with an arrow head at the target. */
-  // Implements: REQ-MAP-009, REQ-MAP-026
+  /**
+   * The selected box and the one pointed at, each drawn with an ink line around it
+   * (ink.js) in `color`; null for none. Only on the isometric map: in walk mode the
+   * selection has its outline (setOutline), and without WebGL there is no shader to
+   * draw the line with.
+   *
+   * Implements: REQ-MAP-068
+   */
+  setInk(selected, hovered, color) {
+    const [wasSelected, wasHovered] = this.inked;
+    this.inked = [selected, hovered];
+    this.inkColor = color;
+    if (this.flat || !this.mesh) return;
+    if (!this.ink) {
+      if (!selected && !hovered) return;
+      this.ink = inkMesh(inkMaterial({ uViewport: this.ribbonUniforms.uViewport, uCenter: this.curve.uCenter, uRadius: this.curve.uRadius, uBend: this.curve.uBend }, BEND_GLSL), 16);
+      this.scene.add(this.ink);
+    }
+    const ink = this.ink, width = ink.geometry.getAttribute('aInk');
+    ink.material.uniforms.uInk.value.set(color);
+    const m = new THREE.Matrix4();
+    let n = 0;
+    // A box and the tiers standing on it (setTiers), from the meshes that draw them.
+    const add = (b, px) => {
+      const i = b.i ?? this.boxes.indexOf(b);
+      if (!(i >= 0)) return;
+      const pieces = [[this.mesh, i]];
+      const r = this.tiers && this.tierRanges.get(i);
+      if (r) for (let k = r[0]; k < r[0] + r[1]; k++) pieces.push([this.tiers, k]);
+      for (const [mesh, k] of pieces) {
+        if (n >= ink.instanceMatrix.count) return;
+        mesh.getMatrixAt(k, m);
+        ink.setMatrixAt(n, m);
+        width.setX(n++, px);
+      }
+    };
+    if (selected) add(selected, SELECTED_PX);
+    if (hovered && hovered !== selected) add(hovered, HOVERED_PX);
+    ink.count = n;
+    ink.visible = n > 0 && !this.walking;
+    ink.instanceMatrix.needsUpdate = true;
+    width.needsUpdate = true;
+    if (selected !== wasSelected || hovered !== wasHovered || n) this.requestRender();
+  }
+
+  /**
+   * arcs: [{from: box, to: box, color, count}] - drawn as raised curves that end in an
+   * arrow head at the target: with WebGL as one mesh of ribbons (ribbons.js), whose
+   * chevrons flow toward the targets for FLOW_SECONDS and then hold still; without it
+   * as lines with a cone at the end.
+   *
+   * Implements: REQ-MAP-009, REQ-MAP-026, REQ-MAP-070
+   */
   setArcs(arcs) {
     this.arcs = arcs; // kept, to be drawn again another way should WebGL go (goFlat)
     for (const c of this.edgeGroup.children) c.geometry.dispose();
     this.edgeGroup.clear();
-    const mats = new Map();
-    const mat = color => {
-      if (!mats.has(color)) mats.set(color, this.bendable(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 })));
-      return mats.get(color);
-    };
-    for (const a of arcs) {
-      const p0 = new THREE.Vector3(a.from.x, a.from.y + a.from.h, a.from.z);
-      const p2 = new THREE.Vector3(a.to.x, a.to.y + a.to.h, a.to.z);
-      const dist = p0.distanceTo(p2);
-      const mid = p0.clone().add(p2).multiplyScalar(0.5);
-      mid.y = Math.max(p0.y, p2.y) + 1.5 + dist * 0.3;
-      const curve = new THREE.QuadraticBezierCurve3(p0, mid, p2);
-      const r = 0.05 + 0.035 * Math.log2(1 + a.count);
-      // Without WebGL a tube that thin falls between the pixels: the curve is stroked
-      // instead (flat.js), as many pixels wide as the tube is thick against the others.
-      const tube = this.flat
-        ? new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(curve.getPoints(32).flatMap((p, k, all) => (k ? [all[k - 1], p] : []))),
-          new THREE.LineBasicMaterial({ color: a.color, transparent: true, opacity: 0.9, linewidth: r / 0.05 }))
-        : new THREE.Mesh(new THREE.TubeGeometry(curve, 32, r, 5, false), mat(a.color));
-      tube.frustumCulled = false; // bounds are flat; walk mode draws the tube bent
-      this.edgeGroup.add(tube);
-
-      const head = new THREE.Mesh(new THREE.ConeGeometry(r * 3, r * 7, 8), mat(a.color));
-      const tangent = curve.getTangent(0.97);
-      head.position.copy(curve.getPoint(0.97));
-      head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tangent);
-      head.frustumCulled = false;
-      this.edgeGroup.add(head);
+    // Whatever was flowing stops with the arcs it belonged to.
+    clearTimeout(this.flowTimer);
+    this.flowStarted = -Infinity;
+    this.setAnimated(false, 'arcs');
+    if (this.flat) {
+      const mats = new Map();
+      const mat = color => {
+        if (!mats.has(color)) mats.set(color, this.bendable(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9 })));
+        return mats.get(color);
+      };
+      for (const a of arcs) {
+        const curve = arcCurve(a), r = arcWidth(a.count);
+        // Without WebGL a ribbon that thin falls between the pixels: the curve is stroked
+        // instead (flat.js), as many pixels wide as the arc is thick against the others.
+        const line = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(curve.getPoints(32).flatMap((p, k, all) => (k ? [all[k - 1], p] : []))),
+          new THREE.LineBasicMaterial({ color: a.color, transparent: true, opacity: 0.9, linewidth: r / 0.05 }));
+        line.frustumCulled = false;
+        this.edgeGroup.add(line);
+        const head = new THREE.Mesh(new THREE.ConeGeometry(r * 3, r * 7, 8), mat(a.color));
+        head.position.copy(curve.getPoint(0.97));
+        head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), curve.getTangent(0.97));
+        head.frustumCulled = false;
+        this.edgeGroup.add(head);
+      }
+    } else if (arcs.length) {
+      this.ribbonMaterial ||= ribbonMaterial(this.ribbonUniforms, BEND_GLSL);
+      const ribbons = new THREE.Mesh(ribbonGeometry(arcs), this.ribbonMaterial);
+      ribbons.frustumCulled = false; // bounds are flat; walk mode draws the ribbons bent
+      ribbons.renderOrder = 8;
+      this.edgeGroup.add(ribbons);
+      // A new selection's arcs flow for a moment, on the ticker the map already has
+      // for what moves (setAnimated), and then stop: nothing moves on a map at rest.
+      if (!reducedMotion()) {
+        this.flowStarted = performance.now();
+        this.setAnimated(true, 'arcs');
+        this.flowTimer = setTimeout(() => {
+          this.setAnimated(false, 'arcs');
+          this.requestRender();
+        }, FLOW_SECONDS * 1000 + TICK);
+      }
     }
     this.requestRender();
+  }
+
+  /**
+   * Makes the change `move` makes to the isometric view - fit, reset, a quarter turn,
+   * centering on a box - a glide instead of a jump: the view is changed at once, as
+   * `move` always did, read, put back, and then eased there over the next frames, so
+   * the eye can follow where things went. Each component closes the same share of
+   * its gap every second (GLIDE_RATE) whatever the frame rate, the zoom by its ratio,
+   * and the glide ends when what is left is less than a pixel or GLIDE_MS is up. Each
+   * frame of it is asked for like any other (requestRender), so the map is still
+   * drawn only while something changes; a drag or a wheel takes over at once. Asked
+   * to keep still (prefers-reduced-motion), the view jumps as it did.
+   *
+   * Implements: REQ-MAP-069
+   */
+  glide(move) {
+    if (this.walking || reducedMotion()) {
+      this.glideTo = null;
+      move();
+      return;
+    }
+    const from = this.viewState();
+    // A glide under way is taken to its end first: `move` is relative to where the
+    // view was going, not to wherever it had got to.
+    if (this.glideTo) this.applyView(this.glideTo.to);
+    this.glideTo = null;
+    move();
+    const to = this.viewState();
+    this.applyView(from);
+    this.glideTo = { to, started: performance.now(), last: performance.now() };
+    this.requestRender();
+  }
+
+  /** The isometric view as numbers a glide can ease: target, orbit angles and zoom. */
+  viewState() {
+    const offset = this.camera.position.clone().sub(this.controls.target);
+    const spherical = new THREE.Spherical().setFromVector3(offset);
+    return { target: this.controls.target.clone(), radius: spherical.radius, polar: spherical.phi, azimuth: spherical.theta, zoom: this.camera.zoom };
+  }
+
+  applyView(v) {
+    this.controls.target.copy(v.target);
+    this.camera.position.setFromSpherical(new THREE.Spherical(v.radius, v.polar, v.azimuth)).add(v.target);
+    this.camera.lookAt(v.target);
+    if (this.camera.zoom !== v.zoom) {
+      this.camera.zoom = v.zoom;
+      this.camera.updateProjectionMatrix();
+    }
+    this.controls.update();
+  }
+
+  // One frame of a glide, at `now` (milliseconds).
+  stepGlide(now) {
+    const glide = this.glideTo, to = glide.to;
+    const k = Math.exp(-GLIDE_RATE * Math.max(0, now - glide.last) / 1000);
+    glide.last = now;
+    const v = this.viewState();
+    // The turn the short way round.
+    let turn = to.azimuth - v.azimuth;
+    turn -= Math.round(turn / (2 * Math.PI)) * 2 * Math.PI;
+    const next = {
+      target: to.target.clone().lerp(v.target, k),
+      radius: to.radius + (v.radius - to.radius) * k,
+      polar: to.polar + (v.polar - to.polar) * k,
+      azimuth: to.azimuth - turn * k,
+      zoom: to.zoom * Math.pow(v.zoom / to.zoom, k),
+    };
+    // Close enough that nothing on the screen would still move by a pixel.
+    const pixel = 1 / to.zoom, size = Math.max(this.container.clientWidth, this.container.clientHeight) / 2;
+    const done = now - glide.started >= (this.flat ? GLIDE_FLAT_MS : GLIDE_MS)
+      || (next.target.distanceTo(to.target) < pixel && Math.abs(turn * k) * size < 1
+        && Math.abs(next.polar - to.polar) * size < 1 && Math.abs(next.zoom / to.zoom - 1) * size < 1);
+    this.glideTo = done ? null : glide;
+    this.applyView(done ? to : next);
+    if (!done) this.requestRender();
   }
 
   /** Orient the camera isometrically; quarter = number of 90° turns. */
@@ -886,6 +1052,9 @@ export class MapScene {
     // Whatever moves by itself - clouds, water, the drift of the void - reads this,
     // so it has to be set per frame and not only where the walker is placed.
     this.curve.uTime.value = performance.now() / 1000;
+    const ribbons = this.ribbonUniforms;
+    ribbons.uViewport.value.set(Math.max(1, this.container.clientWidth), Math.max(1, this.container.clientHeight));
+    ribbons.uFlow.value = clamp((performance.now() - this.flowStarted) / 1000, 0, FLOW_SECONDS) * FLOW_SPEED;
     this.updateDetails();
     this.cullProps(this.view);
     this.depthFirst(this.view);
@@ -1098,6 +1267,9 @@ export class MapScene {
 const TICK = 66;
 // Runs `callback` when the page has nothing else to do, or within two seconds.
 const idle = callback => (window.requestIdleCallback ? requestIdleCallback(callback, { timeout: 2000 }) : setTimeout(callback, 200));
+
+// How many chevron spacings the arcs' chevrons flow a second (ribbons.js).
+const FLOW_SPEED = 1.2;
 
 // How much of a frame building the props may take, in milliseconds (dressLater).
 const DRESS_BUDGET = 6;

@@ -1206,7 +1206,7 @@ function reveal(n) {
     walker.teleport(b);
     walker.quip('teleport');
   }
-  else if (b) scene.centerOn(b.x, b.y + b.h / 2, b.z);
+  else if (b) scene.glide(() => scene.centerOn(b.x, b.y + b.h / 2, b.z));
 }
 
 // Walk mode: the map seen in first person on a small planet (walk.js).
@@ -1404,6 +1404,7 @@ function recolor() {
     return c;
   });
   scene.setColors(colors, faded);
+  scene.setInk(plainly ? null : focus?.selBox ?? null, plainly ? null : L.boxes[state.hovered] ?? null, pal.select);
 }
 
 const mix = (a, b, t) => '#' + new Color(a).lerp(new Color(b), t).getHexString();
@@ -1741,7 +1742,7 @@ function bindControls() {
   $('expand-level').onclick = () => setLevel(state.level + 1);
   $('partial-close').onclick = () => { $('partial').hidden = true; };
   $('collapse-level').onclick = () => setLevel(state.level - 1);
-  $('fit').onclick = () => scene.fit(L.bounds);
+  $('fit').onclick = () => scene.glide(() => scene.fit(L.bounds));
   $('walk').onclick = () => setWalking(!walker.active);
   $('pack-btn').onclick = () => setPackOpen($('pack').hidden);
   $('findings-btn').onclick = () => setFindingsOpen($('findings').hidden);
@@ -1754,9 +1755,9 @@ function bindControls() {
   $('pack-empty').onclick = () => pack.clear();
   // Links, as the export menu's are, so in embed mode the token has to be on them.
   for (const a of $('pack-export').querySelectorAll('a')) a.href = authed(a.getAttribute('href'));
-  $('rotate-left').onclick = () => scene.setIso(scene.quarter - 1);
-  $('rotate-right').onclick = () => scene.setIso(scene.quarter + 1);
-  $('reset-view').onclick = () => scene.reset(L.bounds);
+  $('rotate-left').onclick = () => scene.glide(() => scene.setIso(scene.quarter - 1));
+  $('rotate-right').onclick = () => scene.glide(() => scene.setIso(scene.quarter + 1));
+  $('reset-view').onclick = () => scene.glide(() => scene.reset(L.bounds));
   $('help-btn').onclick = () => { readAway(); $('help').showModal(); };
   // The help's own way back to the introduction, for anyone who skipped it or wants it
   // again. One modal at a time, so the help is closed before the other opens.
@@ -1832,10 +1833,10 @@ function bindControls() {
         break;
       // Fitting, rotating and stepping the depth all move the map's own camera, which
       // is not the one in use while walking, so they belong to the map view alone.
-      case 'Home': if (!walker.active) scene.fit(L.bounds); break;
-      case 'r': if (!walker.active) scene.reset(L.bounds); break;
-      case 'q': if (!walker.active) scene.setIso(scene.quarter - 1); break;
-      case 'e': if (!walker.active) scene.setIso(scene.quarter + 1); break;
+      case 'Home': if (!walker.active) scene.glide(() => scene.fit(L.bounds)); break;
+      case 'r': if (!walker.active) scene.glide(() => scene.reset(L.bounds)); break;
+      case 'q': if (!walker.active) scene.glide(() => scene.setIso(scene.quarter - 1)); break;
+      case 'e': if (!walker.active) scene.glide(() => scene.setIso(scene.quarter + 1)); break;
       case '+': case '=': setLevel(state.level + 1); break;
       case '-': case '_': setLevel(state.level - 1); break;
       case '?': readAway(); $('help').showModal(); break;
