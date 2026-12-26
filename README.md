@@ -330,6 +330,15 @@ it can be piped or redirected like any other output. The sole exception is
 then written to stderr instead, so that a redirected export contains nothing but
 the export. Errors are written to stderr in all cases.
 
+On an interactive terminal the log is easier to read: while the analysis runs,
+one status line on stderr redraws itself with how many files have been read,
+and the log lines are colored - warnings in yellow, the address underlined and
+a link where the terminal supports one. The words are the same. Anywhere else
+the log is written exactly as it always was, byte for byte: into a pipe or a
+file, under CI (`CI` set), with `NO_COLOR` set (to any value), with
+`TERM=dumb`, and with an export written to stdout. The VS Code extension reads
+the log through a pipe, so it gets the plain lines too.
+
 ### Configuration
 
 Settings are resolved in the following order of increasing precedence: built-in

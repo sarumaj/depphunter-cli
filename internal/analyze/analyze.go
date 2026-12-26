@@ -64,6 +64,8 @@ type Options struct {
 	// from the memory limit (guard.NewHeap). A --watch re-analysis passes the first
 	// analysis's (Stats.HeapAllowance).
 	HeapAllowance uint64
+	// Progress is told how far the run has got, for a status line; nil tells nobody.
+	Progress *Progress
 }
 
 // Traced is the optional half of a Registry that can say how it answered each
@@ -188,7 +190,8 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 			}
 		}
 	}
-	counts := &counts{}
+	counts := &counts{progress: options.Progress}
+	options.Progress.enter(Reading, claimed)
 	for _, p := range options.Plugins {
 		// The symbols held back are graph nodes still to be made: they are charged
 		// to the guard now, before the plugin that would take it past the limit.
@@ -203,6 +206,7 @@ func Run(ctx context.Context, root string, options Options) (*graph.Graph, Stats
 			return nil, stats, err
 		}
 	}
+	options.Progress.enter(Linking, 0)
 	// The guard is read while the symbols are made into nodes, too: that is the
 	// largest allocation after parsing.
 	b.placeSymbols(func() bool { return heap.Check(stop) })
@@ -351,6 +355,7 @@ func newBuilder(root string, files []*scan.File, options Options) *builder {
 // which were parsed.
 type counts struct {
 	parsed, cached atomic.Int64
+	progress       *Progress // told of each file read
 	mu             sync.Mutex
 	files          []string
 	cachedFiles    []string // what was taken from the cache
@@ -363,6 +368,7 @@ type counts struct {
 func cachedExtractor(p lang.Plugin, c *cache.Cache, n *counts) lang.Extractor {
 	return func(f *scan.File, source []byte) (*lang.Extraction, error) {
 		key := cache.Key(p.Name(), p.Version(), lang.ClassOf(p, f), source)
+		n.progress.step()
 		if extraction, ok := c.Get(key); ok {
 			n.cached.Add(1)
 			n.mu.Lock()
