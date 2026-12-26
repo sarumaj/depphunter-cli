@@ -48,6 +48,7 @@ const state = {
   linkKind: 'import',     // edges drawn and listed for the selection: import | reference
   theme: 'auto',
   style: 'city',          // what the map is dressed as: city | circuit | galaxy
+  glow: 'auto',           // the finishing pass (lens.js): auto | on | off
   tool: '',               // what walk mode holds; empty leaves tools.js its default
 };
 
@@ -83,7 +84,7 @@ async function main() {
   config = settings;
   Object.assign(state, {
     colorBy: settings.colorBy, heightScale: settings.heightScale, theme: settings.theme,
-    style: settings.style || 'city', tool: settings.tool || '',
+    style: settings.style || 'city', tool: settings.tool || '', glow: settings.glow || 'auto',
   });
   // Saved filters (config ui.hide_languages / hide_islands / path_filter).
   for (const l of settings.hideLanguages || []) state.filters.hiddenLangs.add(l);
@@ -101,6 +102,7 @@ async function main() {
   // Implements: REQ-MAP-066
   scene = new MapScene($('map'), { flat: new URLSearchParams(location.search).has('flat') });
   if (scene.flat) withoutWalk();
+  scene.setGlow(state.glow);
   // ... and it can go while the map is open, wherever the reader is by then.
   scene.onFlat = () => {
     if (walker?.active) walker.exit();
@@ -632,6 +634,7 @@ function viewSettings() {
   return {
     theme: state.theme,
     style: state.style,
+    glow: state.glow,
     colorBy: state.colorBy,
     heightScale: state.heightScale,
     expandDepth: state.level,
@@ -1265,6 +1268,9 @@ function withoutWalk() {
   const walk = $('walk');
   walk.disabled = true;
   walk.title = 'Walk mode needs WebGL, which this browser is not giving the page: the map is drawn without it';
+  const glow = $('glow');
+  glow.disabled = true;
+  glow.title = 'Glow needs WebGL, which this browser is not giving the page';
   document.body.classList.add('flat');
 }
 
@@ -1788,6 +1794,7 @@ function bindControls() {
   bindSelect('height-scale', 'heightScale', () => { relayout(); drawLegend(); });
   bindSelect('theme', 'theme', applyTheme);
   bindSelect('style', 'style', applyStyle);
+  bindSelect('glow', 'glow', () => scene.setGlow(state.glow));
   bindFilters();
   bindSearch();
   bindExport();

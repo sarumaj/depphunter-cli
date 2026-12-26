@@ -179,6 +179,7 @@ void main() {
 const RIBBON_FRAG = `
 uniform float uFlow;
 uniform float uGlow;
+uniform float uEmit;
 varying vec3 vColor;
 varying float vAcross;
 varying float vShape;
@@ -204,7 +205,9 @@ void main() {
   #include <colorspace_fragment>
   c = gl_FragColor.rgb;
   float a = core * vFade;
-  float h = halo * vFade * mix(0.28, 0.55, uGlow);
+  // The glow is light, and blooms where the finishing pass is on (lens.js); the core
+  // is the arc's color and stays it.
+  float h = halo * vFade * mix(0.28, 0.55 * uEmit, uGlow);
   gl_FragColor = vec4(c * a + c * h, a + h * (1.0 - uGlow));
 }
 `;

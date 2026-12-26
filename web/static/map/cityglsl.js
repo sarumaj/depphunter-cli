@@ -98,6 +98,9 @@ export const CITY_VERT_BODY = `
 export const CITY_FRAG_HEAD = NOISE_GLSL + looksGLSL() + `
 uniform float uBend;
 uniform float uNight;
+// How much brighter than white what emits light is drawn: 1 straight to the screen,
+// more into the finishing pass's half floats, so that only light blooms (lens.js).
+uniform float uEmit;
 // 0 city, 1 circuit board, 2 galaxy. The boxes' material is compiled once per style
 // (MapScene.bendable) with the style as a constant, so each program carries only its
 // own painters: a uniform branch still costs its code on some GPUs, and in the
@@ -356,6 +359,9 @@ vec3 streets(vec3 base, vec3 lp, vec3 sz) {
 // same measurement the city uses for its sidewalk.
 const float PAD = 0.03;
 const vec3 GLOW = vec3(0.25, 0.8, 0.95); // the galaxy's light, before it is tinted
+// ... where it is a light rather than a tint: brighter than white into the finishing
+// pass (uEmit), so that it alone blooms.
+#define LIGHT (GLOW * uEmit)
 
 // Solder mask over woven glass, which is what gives a board its color up close and
 // its flat green from across the room.
@@ -504,9 +510,9 @@ vec3 conduits(vec3 base, vec3 lp, vec3 sz) {
   if (r.d2 < 1e8) {
     float s = (r.d2 - r.d1) * 0.5, ws = fwidth(s) + 1e-4;
     float core = 1.0 - smoothstep(0.013 - ws, 0.013 + ws, abs(s));
-    c += GLOW * (core * 0.9 + exp(-abs(s) * 22.0) * 0.35);
+    c += LIGHT * core * 0.9 + GLOW * exp(-abs(s) * 22.0) * 0.35;
   }
-  c += GLOW * 0.7 * band(r.d1, 0.0, 0.022, w); // every platform is rimmed with light
+  c += LIGHT * 0.7 * band(r.d1, 0.0, 0.022, w); // every platform is rimmed with light
   return c * tint(base, uGroundRef);
 }
 
@@ -519,20 +525,20 @@ vec3 crystalFace(vec3 base, float u, float faceW, float v, float h, vec2 seed) {
   float facet = floor(u / 0.2);
   c *= 0.8 + 0.34 * hash12(vec2(facet, floor(v / 0.9)) + seed);
   float bandT = v / 0.45;
-  c += GLOW * band(fract(bandT), 0.0, 0.07, fwidth(bandT)) * 0.45;
+  c += LIGHT * band(fract(bandT), 0.0, 0.07, fwidth(bandT)) * 0.45;
   vec2 cell = vec2(u / 0.11, v / 0.15);
   vec2 cw = fwidth(cell) + 1e-4;
   float id = hash12(floor(cell) + seed);
   float win = band(fract(cell.x), 0.25, 0.75, cw.x) * band(fract(cell.y), 0.3, 0.7, cw.y);
   c += win * step(mix(0.93, 0.82, uNight), id) * vec3(0.85, 0.92, 1.0) * 0.9;
-  c += GLOW * 0.55 * smoothstep(0.82, 1.0, t); // the tip glows
+  c += LIGHT * 0.55 * smoothstep(0.82, 1.0, t); // the tip glows
   return c;
 }
 
 vec3 crystalTop(vec3 base, vec3 lp, vec3 sz, float e) {
   float w = fwidth(e) + 1e-4;
   vec3 c = base * 0.45 + GLOW * 0.1;
-  c += GLOW * 0.7 * (1.0 - smoothstep(0.035 - w, 0.035 + w, e));
+  c += LIGHT * 0.7 * (1.0 - smoothstep(0.035 - w, 0.035 + w, e));
   c *= 0.9 + 0.2 * vnoise(lp.xz * 22.0 + vSeed);
   return c;
 }
@@ -541,7 +547,7 @@ vec3 crystalTop(vec3 base, vec3 lp, vec3 sz, float e) {
 vec3 crystalWall(vec3 base, vec2 p) {
   vec3 c = base * 0.16 * (0.75 + 0.5 * vnoise(p * 13.0));
   float vein = 1.0 - smoothstep(0.0, 0.022, abs(fbm(p * 2.4) - 0.5));
-  c += GLOW * vein * 0.4;
+  c += LIGHT * vein * 0.4;
   return c;
 }
 
@@ -591,7 +597,7 @@ float fresnel(vec3 n, vec3 view) {
 // lamps), dimmer by day, when it has the daylight to compete with.
 vec3 lampFor(float floorId, float id, float coolShare) {
   vec3 warm = vec3(1.0, 0.72, 0.38), cool = vec3(0.74, 0.86, 1.0);
-  return mix(warm, cool, step(floorId, coolShare)) * (0.55 + 0.45 * id) * mix(0.4, 1.0, uNight);
+  return mix(warm, cool, step(floorId, coolShare)) * (0.55 + 0.45 * id) * mix(0.4, uEmit, uNight);
 }
 
 // One pane: the room behind it and the sky in front of it. The room is darker towards
@@ -635,7 +641,7 @@ vec3 facadeFar(vec3 base, int look, float variant) {
   float lampOn = litShare * mix(0.6, 0.5, uNight);
   vec3 wall = base * LOOK_TONE[look] * (0.92 + 0.16 * variant) * dark(0.5);
   vec3 glass = mix(LOOK_GLASS, base * 0.45, LOOK_TINT[look]);
-  vec3 window = glass * dark(0.12) * (1.0 - lampOn) + LOOK_LAMP * 0.8 * lampOn;
+  vec3 window = glass * dark(0.12) * (1.0 - lampOn) + LOOK_LAMP * 0.8 * lampOn * mix(1.0, uEmit, uNight);
   return mix(wall, window, LOOK_SHARE[look]);
 }
 

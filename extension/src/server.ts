@@ -214,6 +214,7 @@ export function argv(config: vscode.WorkspaceConfiguration, root: string): strin
     if (v && v !== 'default') args.push('--ui-default', `${name}=${v}`);
   };
   seed('style', 'style');
+  seed('glow', 'glow');
   seed('theme', 'theme');
   seed('colorBy', 'color_by');
   seed('heightScale', 'height_scale');

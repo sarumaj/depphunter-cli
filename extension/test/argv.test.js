@@ -68,6 +68,7 @@ describe('the command line', () => {
       history: false,
       historyCommits: 500,
       style: 'galaxy',
+      glow: 'off',
       theme: 'dark',
       colorBy: 'churn',
       heightScale: 'log',
@@ -90,7 +91,7 @@ describe('the command line', () => {
       // The view settings go as seeds rather than as flags: a repository that has
       // saved a view of its own keeps it, which is what makes the map's Save button
       // mean something in an editor that has these set.
-      '--ui-default', 'style=galaxy', '--ui-default', 'theme=dark',
+      '--ui-default', 'style=galaxy', '--ui-default', 'glow=off', '--ui-default', 'theme=dark',
       '--ui-default', 'color_by=churn', '--ui-default', 'height_scale=log',
       '--ui-default', 'expand_depth=2', '--ui-default', 'show_std=true',
       '--findings', 'reports/*.json', '--no-vulns', '--no-links',
@@ -112,12 +113,12 @@ describe('the command line', () => {
     // flag beats that file - so a view setting sent as one would make Save quietly
     // stop working for whatever the editor happens to have set.
     const flags = fromSettings({
-      watch: false, style: 'galaxy', theme: 'dark', colorBy: 'churn',
+      watch: false, style: 'galaxy', glow: 'on', theme: 'dark', colorBy: 'churn',
       heightScale: 'log', expandDepth: 2, showStd: true,
     });
-    for (const beats of ['--style', '--theme', '--color-by', '--height-scale', '--expand-depth', '--show-std']) {
+    for (const beats of ['--style', '--glow', '--theme', '--color-by', '--height-scale', '--expand-depth', '--show-std']) {
       assert.ok(!flags.includes(beats), `${beats} would overrule the saved view`);
     }
-    assert.equal(flags.filter(a => a === '--ui-default').length, 6);
+    assert.equal(flags.filter(a => a === '--ui-default').length, 7);
   });
 });

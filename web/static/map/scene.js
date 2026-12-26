@@ -22,6 +22,7 @@ import { CITY_VERT_HEAD, CITY_VERT_BODY, CITY_FRAG_HEAD, CITY_FRAG_BODY } from '
 import { FLOW_SECONDS, arcCurve, arcWidth, ribbonGeometry, ribbonMaterial, ribbonUniforms } from './ribbons.js';
 import { HOVERED_PX, SELECTED_PX, inkMaterial, inkMesh } from './ink.js';
 import { reducedMotion } from '../walk/walkbase.js';
+import { Lens } from './lens.js';
 
 const ISO_POLAR = Math.acos(1 / Math.sqrt(3)); // true isometric elevation (35.26°)
 
@@ -91,7 +92,15 @@ export class MapScene {
     this.curve = {
       uCenter: { value: new THREE.Vector3() }, uRadius: { value: 40 }, uBend: { value: 0 },
       uNight: { value: 0 }, uTime: { value: 0 }, uStyle: { value: 0 },
+      // How much brighter than white light is drawn (lens.js): 1 unless the finishing
+      // pass is on.
+      uEmit: { value: 1 },
     };
+    // The finishing pass (lens.js): 'auto', 'on' or 'off' (setGlow), made on first use.
+    this.glow = 'auto';
+    this.lens = null;
+    // In flight (walk.js setRush): how fast, 0 to 1, and where to on the screen.
+    this.rush = { amount: 0, focus: new THREE.Vector2() };
     this.style = 'city'; // what the same geometry is dressed as (city.js)
     this.animated = false; // whether the map view redraws itself (setAnimated)
     this.ticker = 0;
@@ -147,7 +156,7 @@ export class MapScene {
     this.edgeGroup = new THREE.Group();
     this.scene.add(this.edgeGroup);
     // What the ribbons (ribbons.js) and the ink line (ink.js) read per frame.
-    this.ribbonUniforms = { ...ribbonUniforms(), uCenter: this.curve.uCenter, uRadius: this.curve.uRadius, uBend: this.curve.uBend };
+    this.ribbonUniforms = { ...ribbonUniforms(), uCenter: this.curve.uCenter, uRadius: this.curve.uRadius, uBend: this.curve.uBend, uEmit: this.curve.uEmit };
     this.flowStarted = -Infinity; // when the arcs last started to flow (setArcs)
     this.ink = null;
     this.inked = [null, null];
@@ -188,6 +197,8 @@ export class MapScene {
     this.animated = false;
     this.undressed = null;
     this.dropProps();
+    if (this.lens) this.lens.dispose();
+    this.lens = null;
     lost.dispose();
     // The ink line is a shader's (setInk).
     if (this.ink) {
@@ -289,6 +300,49 @@ export class MapScene {
   }
 
   /**
+   * The finishing pass (lens.js): 'on', 'off', or 'auto', which draws it but leaves
+   * out the bloom while the dynamic resolution has had to draw frames smaller. There
+   * is none without WebGL.
+   *
+   * Implements: REQ-MAP-071
+   */
+  setGlow(mode) {
+    this.glow = ['on', 'off'].includes(mode) ? mode : 'auto';
+    if (this.glow === 'off' && this.lens) {
+      this.lens.dispose();
+      this.lens = null;
+    }
+    if (this.glow === 'off' && this.lens === false) this.lens = null;
+    this.requestRender();
+  }
+
+  /**
+   * The finishing pass, made on first use; null when the setting is off or the GPU
+   * cannot draw into half floats, which a light brighter than white needs.
+   */
+  lensFor() {
+    if (this.glow === 'off') return null;
+    if (!this.lens && this.lens !== false) {
+      const r = this.renderer;
+      const floats = r.extensions?.has('EXT_color_buffer_float') || r.extensions?.has('EXT_color_buffer_half_float');
+      this.lens = floats ? new Lens(Math.min(4, r.capabilities?.maxSamples ?? 0)) : false;
+    }
+    return this.lens || null;
+  }
+
+  /**
+   * How fast the walker flies, 0 to 1, and where to on the screen (-1 to 1 each way),
+   * for the finishing pass's speed lines and blur; 0 when on the ground. Asked to
+   * keep still (prefers-reduced-motion), there are none.
+   *
+   * Implements: REQ-WALK-065
+   */
+  setRush(amount, focus) {
+    this.rush.amount = reducedMotion() ? 0 : clamp(amount, 0, 1);
+    if (focus) this.rush.focus.copy(focus);
+  }
+
+  /**
    * Whether the map view keeps drawing itself. It renders on demand otherwise -
    * nothing on a still map changes, and a canvas that redraws forever is a fan
    * running for nothing - so a style with something moving in it has to ask.
@@ -335,8 +389,15 @@ export class MapScene {
    * Implements: REQ-CITY-002
    */
   bendable(material, city = false) {
+    // What gives light (userData.emits: a lamp's glow, a flame) is drawn brighter than
+    // white while the finishing pass is on, so that it blooms (lens.js).
+    const emits = () => !city && material.userData.emits && material.isMeshBasicMaterial;
     material.onBeforeCompile = shader => {
       Object.assign(shader.uniforms, this.curve);
+      if (emits()) {
+        shader.fragmentShader = 'uniform float uEmit;\n' + shader.fragmentShader
+          .replace('#include <opaque_fragment>', 'outgoingLight *= uEmit;\n#include <opaque_fragment>');
+      }
       let body = BENT_PROJECT_VERTEX;
       if (city) {
         Object.assign(shader.uniforms, this.roads);
@@ -346,7 +407,7 @@ export class MapScene {
       }
       shader.vertexShader = BEND_GLSL + (city ? CITY_VERT_HEAD : '') + shader.vertexShader.replace('#include <project_vertex>', body);
     };
-    material.customProgramCacheKey = () => (city ? `bend-city-${this.style}` : 'bend');
+    material.customProgramCacheKey = () => (city ? `bend-city-${this.style}` : emits() ? 'bend-emit' : 'bend');
     return material;
   }
 
@@ -1057,9 +1118,24 @@ export class MapScene {
     ribbons.uFlow.value = clamp((performance.now() - this.flowStarted) / 1000, 0, FLOW_SECONDS) * FLOW_SPEED;
     this.updateDetails();
     this.cullProps(this.view);
+    const lens = this.lensFor();
+    this.curve.uEmit.value = lens ? EMIT : 1;
+    if (lens) lens.begin(r, r.getDrawingBufferSize(_buffer).x, _buffer.y);
     this.depthFirst(this.view);
     r.render(this.scene, this.view);
     r.autoClear = true;
+    // Light is as bright as white again for everything drawn straight to eight bits
+    // (the hands, the camera's film).
+    this.curve.uEmit.value = 1;
+    if (lens) {
+      const rush = this.walking ? this.rush.amount : 0;
+      lens.finish(r, {
+        bloom: sharp || this.glow === 'on' || this.resolution.scale >= 1,
+        rush, focus: this.rush.focus,
+        // Redrawn on twos and threes: twelve times a second, as a comic would.
+        lines: Math.floor(performance.now() / 1000 * 12),
+      });
+    }
     // The held tool, second and on top of everything: the depth buffer is cleared
     // between the two, so nothing in the world can occlude a hand that is, in truth,
     // a few centimeters from the lens.
@@ -1267,6 +1343,10 @@ export class MapScene {
 const TICK = 66;
 // Runs `callback` when the page has nothing else to do, or within two seconds.
 const idle = callback => (window.requestIdleCallback ? requestIdleCallback(callback, { timeout: 2000 }) : setTimeout(callback, 200));
+
+// How much brighter than white light is drawn into the finishing pass (lens.js).
+const EMIT = 1.8;
+const _buffer = new THREE.Vector2();
 
 // How many chevron spacings the arcs' chevrons flow a second (ribbons.js).
 const FLOW_SPEED = 1.2;

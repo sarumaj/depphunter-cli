@@ -46,6 +46,10 @@ import { inBlaze } from '../hunt/flames.js';
 import { massTop } from '../map/details.js';
 
 const FLY = 10; // units per second
+// The speeds through the air, in units a second, at which speed lines begin and are at
+// their thickest (rush).
+const RUSH_FROM = 5, RUSH_FULL = 22;
+const _rushFocus = new THREE.Vector2(), _rushAhead = new THREE.Vector3();
 const BODY = 0.12;          // walker radius for collisions
 const CELL = 2;             // spatial grid for box lookups
 // A grid cell as one number rather than "gx,gz". These lookups happen several hundred
@@ -1947,12 +1951,36 @@ export class Walker {
       if (!this.still && !this.arrival && !this.showing) this.updateAim();
       this.drawPath();
       this.drawLine();
+      this.rush(deltaTime);
       this.scene.renderNow(true, this.resting(now));
       if (this.frozen && this.focus) this.drawFocus();
       else this.drawCatchFocus();
       this.hooks.onRender();
       this.loop();
     });
+  }
+
+  /**
+   * How fast the walker rushes through the air, for the finishing pass's speed lines
+   * and blur (scene.js setRush): nothing on the ground or in the water, and in the
+   * air a share of the way from RUSH_FROM to RUSH_FULL units a second, eased so that
+   * a burst does not snap them on. They stream out from where the walker is going.
+   *
+   * Implements: REQ-WALK-065
+   */
+  rush(deltaTime) {
+    const p = this.p;
+    const aloftNow = (p.fly || aloft(this.chute) || !p.ground) && !this.dying && !this.arrival;
+    const want = aloftNow ? THREE.MathUtils.smoothstep(this.moving.length(), RUSH_FROM, RUSH_FULL) : 0;
+    // Eased up and down in the air, and gone at once on landing.
+    this.rushing = aloftNow ? ease(this.rushing ?? 0, want, 0.25, deltaTime) : 0;
+    if (this.rushing < 1e-3) this.rushing = 0;
+    const focus = _rushFocus.set(0, 0);
+    if (this.rushing && this.eyeAt) {
+      const ahead = _rushAhead.copy(this.moving).normalize().multiplyScalar(20).add(this.eyeAt).project(this.scene.walkCamera);
+      if (Math.abs(ahead.z) <= 1) focus.set(clamp(ahead.x, -1, 1), clamp(ahead.y, -1, 1));
+    }
+    this.scene.setRush?.(this.rushing, focus);
   }
 
   /**
