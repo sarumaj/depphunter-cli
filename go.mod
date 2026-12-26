@@ -5,7 +5,7 @@ go 1.27.1
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/cli/browser v1.3.0
-	github.com/emicklei/dot v1.11.1
+	github.com/emicklei/dot v1.11.2
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/kballard/go-shellquote v0.0.0-20180428030007-95032a82bc51
 	// Implements: REQ-LANG-013
