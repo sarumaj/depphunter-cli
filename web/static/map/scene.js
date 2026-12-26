@@ -45,6 +45,8 @@ const FILM_W = 192, FILM_H = 144;
 const MOVES = new Set(['circuit', 'galaxy']);
 // How far the clouds go across the sky for a unit the wind blows: they are high up.
 const CLOUD_DRIFT = 0.01;
+// How many strips walk mode's sky is painted in, one a frame (stepSky).
+const STRIPS = 16;
 // How far round the sky a painted sky's clouds turn for a unit they drift.
 const CLOUD_SPIN = 0.012;
 
@@ -288,8 +290,11 @@ export class MapScene {
   }
 
   /**
-   * Paints walk mode's sky again (skybake.js) if what it shows has changed since it
-   * was last painted: the style, the theme's colors, night. Once, then nothing a frame.
+   * Starts painting walk mode's sky again (skybake.js) if what it shows has changed
+   * since it was last painted: the style, the theme's colors, night. The painting is
+   * done a strip a frame (stepSky), so that no frame waits for all of it - on a GPU
+   * drawn in software, all of it at once is seconds - and the sky is worked out live
+   * until it is finished. Then nothing a frame.
    *
    * Implements: REQ-WALK-067
    */
@@ -298,14 +303,34 @@ export class MapScene {
     if (this.flat || !this.colors || !this.halfFloats()) return;
     const u = this.sky.material.uniforms;
     const key = [this.style, u.uTop.value.getHexString(), u.uHorizon.value.getHexString(), this.curve.uNight.value].join('|');
-    if (key === this.skyPainted) return;
-    this.skyTarget = bakeSky(this.renderer, this.sky, bakeWidth(), this.skyTarget);
-    this.skyPainted = key; // once painted: a painting that failed is tried again
-    u.uBaked.value = this.skyTarget.texture;
-    if (!('BAKED' in this.sky.material.defines)) {
-      this.sky.material.defines.BAKED = '';
+    if (key === this.skyPainted || key === this.skyPainting?.key) return;
+    this.skyPainting = { key, strip: 0, width: bakeWidth(this.renderer) };
+    if ('BAKED' in this.sky.material.defines) {
+      delete this.sky.material.defines.BAKED; // live until the new painting is done
       this.sky.material.needsUpdate = true;
     }
+  }
+
+  /**
+   * Paints the next strip of the sky being painted (paintSky), and shows it once done.
+   * A strip that cannot be painted ends the painting, and the sky stays live: walk
+   * mode's frame is not the place to fail.
+   */
+  stepSky() {
+    const painting = this.skyPainting;
+    if (!painting) return;
+    try {
+      this.skyTarget = bakeSky(this.renderer, this.sky, painting.width, this.skyTarget, painting.strip, STRIPS);
+    } catch {
+      this.skyPainting = null;
+      return;
+    }
+    if (++painting.strip < STRIPS) return;
+    this.skyPainting = null;
+    this.skyPainted = painting.key;
+    this.sky.material.uniforms.uBaked.value = this.skyTarget.texture;
+    this.sky.material.defines.BAKED = '';
+    this.sky.material.needsUpdate = true;
   }
 
   /**
@@ -1154,6 +1179,7 @@ export class MapScene {
     ribbons.uViewport.value.set(Math.max(1, this.container.clientWidth), Math.max(1, this.container.clientHeight));
     ribbons.uFlow.value = clamp((performance.now() - this.flowStarted) / 1000, 0, FLOW_SECONDS) * FLOW_SPEED;
     this.updateDetails();
+    if (this.walking) this.stepSky();
     this.cullProps(this.view);
     const lens = this.lensFor();
     this.curve.uEmit.value = lens ? EMIT : 1;

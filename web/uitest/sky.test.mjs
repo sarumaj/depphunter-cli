@@ -51,40 +51,53 @@ describe('the sky painted once', () => {
   });
 
   // Verifies: REQ-WALK-067
-  it('is painted again only when what it shows changes', () => {
-    let bakes = 0;
+  it('is painted again only when what it shows changes, a strip a frame', () => {
+    const strips = [];
     const sky = makeSky(curve());
     const scene = Object.assign(Object.create(MapScene.prototype), {
       flat: false, colors: {}, style: 'city', sky, curve: curve(),
-      renderer: Object.assign(recorder(), { render() { bakes++; }, extensions: { has: () => true } }),
+      renderer: Object.assign(recorder(), { render() { strips.push({ ...scene.skyTarget?.scissor }); }, extensions: { has: () => true } }),
     });
-    scene.paintSky();
-    scene.paintSky();
-    assert.equal(bakes, 1, 'a sky that has not changed was painted again');
+    const paint = () => {
+      scene.paintSky();
+      for (let frame = 0; frame < 40; frame++) scene.stepSky();
+    };
+    paint();
+    assert.equal(strips.length, 16, 'not painted in sixteen strips');
     assert.ok('BAKED' in sky.material.defines, 'the dome does not look the painting up');
     assert.equal(sky.material.uniforms.uBaked.value, scene.skyTarget.texture);
+    // The strips cover the picture from the bottom to the top, once each.
+    assert.equal(scene.skyTarget.scissor.y + scene.skyTarget.scissor.w, scene.skyTarget.height);
+    paint();
+    assert.equal(strips.length, 16, 'a sky that has not changed was painted again');
+    // While a new one is painted, the sky is worked out live.
     sky.material.uniforms.uTop.value.set('#03060d');
     scene.paintSky();
-    assert.equal(bakes, 2);
+    assert.ok(!('BAKED' in sky.material.defines), 'half a painting is shown');
+    for (let frame = 0; frame < 40; frame++) scene.stepSky();
+    assert.equal(strips.length, 32);
     scene.style = 'galaxy';
-    scene.paintSky();
-    assert.equal(bakes, 3);
+    paint();
+    assert.equal(strips.length, 48);
     // Where half floats cannot be drawn into, the sky stays worked out live.
     const plain = makeSky(curve());
     Object.assign(scene, { sky: plain, skyPainted: null, renderer: Object.assign(recorder(), { extensions: { has: () => false } }) });
-    scene.paintSky();
+    paint();
     assert.ok(!('BAKED' in plain.material.defines));
   });
 
   // Verifies: REQ-WALK-067
-  it('is tried again after a painting that failed, and the renderer is put back', () => {
+  it('gives way to the live sky when it cannot be painted, and the renderer is put back', () => {
     const sky = makeSky(curve()), r = recorder();
     r.render = () => { throw new Error('lost'); };
     const scene = Object.assign(Object.create(MapScene.prototype), {
       flat: false, colors: {}, style: 'city', sky, curve: curve(), renderer: Object.assign(r, { extensions: { has: () => true } }),
     });
-    assert.throws(() => scene.paintSky());
+    scene.paintSky();
+    scene.stepSky(); // does not throw into walk mode's frame
     assert.equal(scene.skyPainted, undefined);
+    assert.equal(scene.skyPainting, null);
+    assert.ok(!('BAKED' in sky.material.defines));
     assert.equal(r.getRenderTarget(), 'canvas');
     assert.equal(r.autoClear, false);
   });

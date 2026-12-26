@@ -18,7 +18,9 @@ again only when the style, the theme's sky colors or night change: what holds
 still (the gradient, the glow round the sun, the galaxy's band and nebulae) in
 one equirectangular half, and the clouds as a layer in the other, their light
 laid on in four flat tones; each half 2048 by 1024 pixels, 1024 by 512 where
-the pointer is coarse. Each frame **shall** then look the sky up in that
+the pointer is coarse or the GPU is drawn in software. The painting **shall** be
+done a sixteenth a frame, the sky worked out live until it is finished, so that
+no frame waits for all of it. Each frame **shall** then look the sky up in that
 picture, the clouds turned round the sky as far as the wind has blown them and
 the rest held still, and **shall** draw only the stars and the sun's disc live
 over it. Where the GPU cannot draw into half floats the sky **shall** be worked

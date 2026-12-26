@@ -22,10 +22,11 @@ let quad = null, camera = null;
 
 /**
  * Paints the base of `sky` (makeSky), with its current uniforms, into `target` - made,
- * or remade at another `width`, as needed - and returns the target. The renderer's
- * target and clear settings are left as they were found.
+ * or remade at another `width`, as needed - and returns the target: all of it, or the
+ * `strip`th of `strips` strips of it from the bottom. The renderer's target and clear
+ * settings are left as they were found.
  */
-export function bakeSky(renderer, sky, width, target = null) {
+export function bakeSky(renderer, sky, width, target = null, strip = 0, strips = 1) {
   if (!target || target.width !== width) {
     target?.dispose();
     target = new THREE.WebGLRenderTarget(width, width, {
@@ -61,9 +62,12 @@ export function bakeSky(renderer, sky, width, target = null) {
   quad.material.uniforms = { ...uniforms, uCloud: { value: new THREE.Vector2() } };
   const was = renderer.getRenderTarget(), face = renderer.getActiveCubeFace?.(), level = renderer.getActiveMipmapLevel?.();
   const autoClear = renderer.autoClear;
+  const tall = target.height / strips;
+  target.scissor.set(0, Math.round(strip * tall), target.width, Math.round((strip + 1) * tall) - Math.round(strip * tall));
+  target.scissorTest = strips > 1;
   try {
     renderer.setRenderTarget(target);
-    renderer.autoClear = true;
+    renderer.autoClear = false; // the quad covers every pixel of the strip
     renderer.render(quad, camera);
   } finally {
     renderer.setRenderTarget(was, face, level);
@@ -72,8 +76,19 @@ export function bakeSky(renderer, sky, width, target = null) {
   return target;
 }
 
-/** The picture's width for this device: smaller where the pointer is a finger. */
-export function bakeWidth() {
+/**
+ * The picture's width for this device: smaller where the pointer is a finger, or where
+ * the GPU is drawn in software (SwiftShader, llvmpipe), which paints a picture this
+ * size in seconds.
+ */
+export function bakeWidth(renderer = null) {
   const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-  return coarse ? LITE : FULL;
+  return coarse || software(renderer) ? LITE : FULL;
+}
+
+function software(renderer) {
+  const gl = renderer?.getContext?.();
+  const info = gl?.getExtension?.('WEBGL_debug_renderer_info');
+  const name = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : '';
+  return /swiftshader|llvmpipe|software/i.test(name);
 }
