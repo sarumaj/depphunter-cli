@@ -6,6 +6,7 @@ type: functional
 priority: must
 status: implemented
 verification:
+  - ui
   - manual
 ---
 
@@ -25,3 +26,6 @@ would make a click that never does anything else.
 
 1. In an editor webview that withholds pointer lock, dragging turns the view and
    a click uses the tool.
+2. Dragging turns the view by how far the pointer moved on the page, also where
+   the browser reports no `movementX`/`movementY` outside a lock (WebKit, for
+   events an editor makes itself because it draws its webviews offscreen).

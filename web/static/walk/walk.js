@@ -1553,6 +1553,13 @@ export class Walker {
     // button while one is held fires pointermove rather than pointerdown, so firing
     // while scoped would never arrive.
     let fresh = false; // the first movement after locking can carry a bogus jump
+    let last = null;   // where the pointer was at the previous move, outside a lock
+    // A drag measures from where the button went down, not from wherever the pointer
+    // was last seen before it, which may be long ago and far away.
+    const startDrag = e => {
+      last = { x: e.clientX, y: e.clientY };
+      return { ...last, moved: false };
+    };
     // Implements: REQ-WALK-012, REQ-WALK-014, REQ-WALK-015, REQ-WALK-045
     canvas.addEventListener('mousedown', e => {
       if (!this.active || this.dying !== null) return;
@@ -1573,7 +1580,7 @@ export class Walker {
       // the map did nothing at all - which is what the HUD and the help had been
       // promising would walk on again.
       if (this.frozen) {
-        if (e.button === 0) drag = { x: e.clientX, y: e.clientY, moved: false };
+        if (e.button === 0) drag = startDrag(e);
         return;
       }
       // The wheel has the mouse while it is up: the left button takes what it is
@@ -1604,7 +1611,7 @@ export class Walker {
         // either way, so a tap is a tap whatever the tool is.
         this.firing = true;
         this.fire();
-      } else drag = { x: e.clientX, y: e.clientY, moved: false };
+      } else drag = startDrag(e);
     });
     window.addEventListener('mouseup', e => {
       if (e.button === 2) this.setScoped(false);
@@ -1621,23 +1628,33 @@ export class Walker {
     });
     // Implements: REQ-WALK-011, REQ-WALK-047
     window.addEventListener('pointermove', e => {
+      const locked = document.pointerLockElement === canvas;
+      const [dx, dy] = pointerStep(e, last, locked);
+      last = locked ? null : { x: e.clientX, y: e.clientY };
       if (!this.active) return;
       // The wheel takes the mouse whether or not the pointer was ever captured. Where
       // the lock is refused the view is turned by dragging, and a wheel that could
       // only be aimed by dragging is a wheel nobody would find - and Esc, which is one
       // of the ways to back out of it, hands the lock back on its way past.
-      if (this.wheel.open) { this.aimWheel(e.movementX || 0, e.movementY || 0); return; }
-      if (document.pointerLockElement === canvas) {
+      if (this.wheel.open) { this.aimWheel(dx, dy); return; }
+      if (locked) {
         if (fresh) { fresh = false; return; }
         // Clamp implausible jumps (some browsers report one after focus changes)
         // instead of dropping them: a fast flick still turns the view.
         const cap = v => Math.max(-MAX_LOOK_STEP, Math.min(MAX_LOOK_STEP, v));
-        this.look(cap(e.movementX), cap(e.movementY));
+        this.look(cap(dx), cap(dy));
       } else if (drag && e.buttons & 1) {
         drag.moved ||= Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 4;
-        if (drag.moved) this.look(e.movementX, e.movementY);
+        if (drag.moved) this.look(dx, dy);
       }
     });
+    // Where the pointer was last seen, for pointerStep. Leaving the page, the window
+    // losing the focus and the lock coming or going each forget it, so the pointer
+    // turning up somewhere else afterwards is not taken for a sweep across the screen.
+    const forget = () => { last = null; };
+    document.documentElement.addEventListener('pointerleave', forget);
+    document.addEventListener('pointerlockchange', forget);
+    window.addEventListener('blur', forget);
     window.addEventListener('blur', () => this.setScoped(false));
     // Implements: REQ-WALK-013
     canvas.addEventListener('wheel', e => {
@@ -3124,6 +3141,27 @@ export class Walker {
 }
 
 Object.assign(Walker.prototype, tracker, shots, trajectory, canopy, play, quips);
+
+/**
+ * How far the pointer went since the previous move, as [dx, dy].
+ *
+ * With the pointer captured that is movementX/Y, in whatever units the browser
+ * counts it: the pointer itself stays put, so there is nothing else to measure.
+ * Without it, it is worked out in CSS pixels from where the pointer is now and where
+ * it was (`last`, null for nothing seen yet), because movementX/Y outside a lock
+ * cannot be relied on: WebKit reported 0 for every move of a drag (seen in
+ * Playwright's WebKit, which hands the page events it makes itself, as an editor
+ * does that draws its webviews offscreen - RSCode with WebKitGTK on Linux), and
+ * dragging to look, all that is left where the lock is refused, then turned nothing
+ * at all.
+ *
+ * Implements: REQ-WALK-047
+ */
+export function pointerStep(e, last, locked) {
+  if (locked) return [e.movementX || 0, e.movementY || 0];
+  if (!last) return [0, 0];
+  return [e.clientX - last.x, e.clientY - last.y];
+}
 
 /**
  * Where the first arrival has the walker at t (0 to 1): from behind and to the right

@@ -1383,6 +1383,23 @@ describe('Esc while held, and keys during the flight in', () => {
     assert.equal(w.noLock, true, 'two refusals later no longer count');
   });
 
+  // Verifies: REQ-WALK-047
+  it('turns the view by how far the pointer went, where movementX says nothing', () => {
+    // A drag without the lock as WebKit hands it over from an embedder that makes the
+    // events itself: movementX is 0 for every move, and the pointer still went 15
+    // pixels right and 4 up. Measured, not taken from movementX.
+    const move = (x, y) => ({ clientX: x, clientY: y, movementX: 0, movementY: 0 });
+    assert.deepEqual(WALK.pointerStep(move(115, 96), { x: 100, y: 100 }, false), [15, -4]);
+    // Nothing seen yet (the first move, or the first after coming back into the page):
+    // no step, rather than one from wherever the pointer was last.
+    assert.deepEqual(WALK.pointerStep(move(115, 96), null, false), [0, 0]);
+    // With the pointer captured it does not move on the screen, and movementX is all
+    // there is.
+    const held = { clientX: 320, clientY: 200, movementX: -7, movementY: 3 };
+    assert.deepEqual(WALK.pointerStep(held, { x: 320, y: 200 }, true), [-7, 3]);
+    assert.deepEqual(WALK.pointerStep({ clientX: 0, clientY: 0 }, null, true), [0, 0]);
+  });
+
   // Verifies: REQ-WALK-051
   it('lands on any key during the flight in, not only walk mode\'s', () => {
     for (const code of ['KeyK', 'Digit1', 'KeyW', 'Slash']) {
