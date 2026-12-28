@@ -6,6 +6,24 @@ Unreleased section.
 
 <!-- markdownlint-disable MD013 -->
 
+## 3.7.0 - 2026-12-28
+
+### Added
+
+- a progress line and color on an interactive terminal, the plain log elsewhere
+- the sea reflects the city in walk mode
+- walk mode's sky painted once, walls lit in two bands and a sun-warmed haze
+- an optional finishing pass that makes light glow, and speed lines in flight
+- glide the camera, draw arcs as flowing ribbons and ink the selection
+
+### Fixed
+
+- paint walk mode's sky a strip a frame, smaller on a software GPU
+
+### Dependencies
+
+- update module github.com/emicklei/dot to v1.11.2
+
 ## 3.6.0 - 2026-12-21
 
 ### Added
